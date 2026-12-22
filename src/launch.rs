@@ -14,7 +14,7 @@ use crate::mark::{account_name, group_id, is_admin, ptrace_is_limited, LOOK_SLIC
 use crate::wire::{checked, Header, Request, HANDOVER};
 use crate::{agents, ledger, look, power, record};
 
-const START: &str = "/usr/libexec/recagent/recagent-start";
+pub const START: &str = "/usr/libexec/recagent/recagent-start";
 /// The number of the last mark of this boot.
 const COUNTER: &str = "/run/recagent/number";
 /// What keeps the scheme whole (hole 14), each beside the release's copy.

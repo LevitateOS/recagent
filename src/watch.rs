@@ -278,8 +278,13 @@ impl Watcher {
                     Told::Sent if other => format!(" {account} gets a message each time it starts and ends."),
                     Told::Sent => " You get a message each time it starts and ends.".to_owned(),
                     Told::NoWay => {
-                        let none = if other { format!("{account} gets") } else { "You get".to_owned() };
-                        format!(" {none} no messages from it yet. {}", next_step("To get them on a phone", "sudo recmcp messages ntfy", uid, other))
+                        let (to, gets, their) = if other {
+                            (format!("to {account} "), format!("{account} gets"), format!("{account}'s"))
+                        } else {
+                            (String::new(), "you get".to_owned(), "your".to_owned())
+                        };
+                        let how = next_step("To get them on a phone", "sudo recmcp messages ntfy", uid, other);
+                        format!(" Messages {to}are not set up, so {gets} none when it starts or ends. {how}. Until then, {their} `recagent rules` and notice at sign-in show its starts.")
                     }
                     Told::Failed => format!(
                         " The message about it could not be sent, so do not count on messages from it. `recagent list{}` shows what runs.",
@@ -637,9 +642,10 @@ enum Told {
 fn tell(account: &str, text: &str) -> Told {
     static NUMBER: AtomicU32 = AtomicU32::new(0);
     let unit = format!("recagent-tell-{}-{}.service", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed));
-    // Without a way to the person it ends with 3, and that is no failed service.
+    // No `SuccessExitStatus=`: with it systemd-run answers 0, and 3, no way to the person, would
+    // read as sent.
     let send = || -> io::Result<Option<i32>> {
-        let mut child = recmcp(&unit, &["RuntimeMaxSec=20", "ProtectHome=yes", "SuccessExitStatus=1 3"], &["tell", "--user", account], Stdio::inherit())?;
+        let mut child = recmcp(&unit, &["RuntimeMaxSec=20", "ProtectHome=yes"], &["tell", "--user", account], Stdio::inherit())?;
         // Dropped at once, which is the end of the text.
         let written = child.stdin.take().map_or(Ok(()), |mut input| input.write_all(text.as_bytes()));
         let status = child.wait()?;

@@ -1,5 +1,5 @@
-//! `recagent notice`: at a login, the AIs that were started for this account since the person
-//! last saw it. It is their own programs that show it and that remember what was shown, so
+//! `recagent notice`: at a login, that the person's AI is stopped, when it is, and the AIs that
+//! were started for this account since the person last saw it. It is their own programs that show it and that remember what was shown, so
 //! those can hide it; the record itself they cannot change.
 
 use std::collections::BTreeMap;
@@ -10,6 +10,7 @@ use std::{env, fs};
 
 use crate::list::{local, plain};
 use crate::mark::in_own_mark;
+use crate::power;
 use crate::record::{self, Start};
 
 /// The most programs that are named.
@@ -23,15 +24,43 @@ struct Seen {
     n: u64,
 }
 
-/// Shows what is new, on standard output or as a notification of the desktop, and remembers
-/// that when it was shown.
-pub fn notice(uid: u32, desktop: bool) -> io::Result<()> {
+/// Shows the stop and what is new, on standard output or as a notification of the desktop, and
+/// remembers what of the starts was shown. `starts` leaves the stop out: a shell that is no login
+/// does not repeat it.
+pub fn notice(uid: u32, desktop: bool, starts: bool) -> io::Result<()> {
     // Nobody but the person counts as having seen it. A login must not wait, whatever hangs.
     if uid == 0 || in_own_mark() {
         return Ok(());
     }
     // SAFETY: alarm only sets a timer of this process, whose end is the default.
     unsafe { libc::alarm(if desktop { 30 } else { 2 }) };
+    let stopped = if starts { None } else { power::refusal(uid, false) };
+    let stays = stopped.is_some();
+    let mut text = stopped.map_or_else(String::new, |why| why + "\n");
+    // The record is closed to some accounts, which still hear of the stop.
+    let new = unseen(uid);
+    if let Ok(Some((started, ..))) = &new {
+        text += started;
+    }
+    if !text.is_empty() {
+        if desktop {
+            notify(&text, stays)?;
+        } else {
+            io::stdout().write_all(text.as_bytes())?;
+        }
+    }
+
+    let Some((_, file, seen)) = new? else { return Ok(()) };
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let draft = file.with_extension("new");
+    fs::write(&draft, serde_json::to_vec(&seen)?)?;
+    fs::rename(draft, file)
+}
+
+/// The lines of the starts that were not shown, and what to remember, where, once they are.
+fn unseen(uid: u32) -> io::Result<Option<(String, PathBuf, Seen)>> {
     let own: Vec<Start> = record::starts()?.into_iter().filter(|start| start.uid == uid).collect();
     let file = memory()?;
     let seen: Option<Seen> = fs::read(&file).ok().and_then(|text| serde_json::from_slice(&text).ok());
@@ -43,20 +72,7 @@ pub fn notice(uid: u32, desktop: bool) -> io::Result<()> {
             None => &own[own.iter().position(|start| start.time > seen.time).unwrap_or(own.len())..],
         },
     };
-    let Some(last) = new.last() else { return Ok(()) };
-    let lines = lines(new);
-    if desktop {
-        notify(&lines)?;
-    } else {
-        io::stdout().write_all(lines.as_bytes())?;
-    }
-
-    if let Some(folder) = file.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    let draft = file.with_extension("new");
-    fs::write(&draft, serde_json::to_vec(&Seen { time: last.time, boot: last.boot.clone(), n: last.n })?)?;
-    fs::rename(draft, file)
+    Ok(new.last().map(|last| (lines(new), file, Seen { time: last.time, boot: last.boot.clone(), n: last.n })))
 }
 
 /// One for each program, the last one started first.
@@ -90,11 +106,14 @@ fn memory() -> io::Result<PathBuf> {
     Ok(state.ok_or(io::ErrorKind::NotFound)?.join("recagent/seen"))
 }
 
-fn notify(lines: &str) -> io::Result<()> {
+/// `stays`: it stays on the screen until the person closes it.
+fn notify(lines: &str, stays: bool) -> io::Result<()> {
     // Its text may be read as markup.
     let text = lines.trim_end().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let status = Command::new("notify-send")
-        .args(["--app-name=recagent", "--icon=dialog-information", "--", "Your AI", &text])
+        .args(["--app-name=recagent", "--icon=dialog-information"])
+        .args(stays.then_some("--expire-time=0"))
+        .args(["--", "Your AI", &text])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .status()?;

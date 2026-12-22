@@ -1,8 +1,9 @@
 //! Becoming a program, as a shell starts one, with exactly the given arguments and
 //! environment.
 
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, CStr, CString, OsStr};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 
 /// Where a program without a slash is looked for when the environment has no PATH.
 const DEFAULT_PATH: &[u8] = b"/usr/local/bin:/usr/bin:/bin";
@@ -35,6 +36,15 @@ pub fn become_program(args: &[CString], env: &[CString]) -> (u8, String) {
         Some(libc::EACCES) => (126, format!("{name}: {error}")),
         _ => (127, format!("{name}: there is no such program")),
     }
+}
+
+/// Whether [`become_program`] would find a file to run, with the rights of this process.
+pub fn is_there(program: &CStr, env: &[CString]) -> bool {
+    candidates(program, env).iter().any(|path| {
+        let file = std::fs::metadata(OsStr::from_bytes(path.to_bytes())).is_ok_and(|about| about.is_file());
+        // SAFETY: `path` is a C string.
+        file && unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0
+    })
 }
 
 /// The files `program` can mean.

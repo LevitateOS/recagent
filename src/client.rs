@@ -8,15 +8,15 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
 use recagent::exec::become_program;
-use recagent::mark::{account_id, account_name, in_own_mark, is_admin, next_step};
+use recagent::mark::{account, account_id, account_name, in_own_mark, is_admin, next_step};
 use recagent::wire::{self, checked, is_terminal, Request};
 use recagent::events::{Kind, KINDS};
-use recagent::launch::May;
+use recagent::launch::{self, May};
 use recagent::rules::{self, Ask, Do, Rule, Said, Shown};
-use recagent::{list, notice, power};
+use recagent::{agents, list, notice, power};
 
 const HELP: &str = "\
 Usage: recagent run PROGRAM [ARGUMENT...]
@@ -39,8 +39,8 @@ rules   What starts an AI by itself when something happens.
 
 An administrator can stop and resume the AI of somebody else:
 sudo recagent stop --user NAME, and sudo recagent resume --user NAME.
-`recagent notice` shows what was started since it last did; it runs when you log
-in.
+`recagent notice` says when your AI is stopped, and shows what was started since
+it last did; it runs when you log in.
 
 Every start is written to /var/lib/recagent/marks.
 
@@ -130,8 +130,9 @@ fn look_after(command: &str, args: &[OsString]) -> ExitCode {
             list::list(uid, options.contains(&"--all"), options.contains(&"--json"))
                 .map_err(|error| format!("systemd did not say what runs ({error})."))
         }
-        ("notice", []) => return seen(notice::notice(uid, false)),
-        ("notice", ["--desktop"]) => return seen(notice::notice(uid, true)),
+        ("notice", []) => return seen(notice::notice(uid, false, false)),
+        ("notice", ["--starts"]) => return seen(notice::notice(uid, false, true)),
+        ("notice", ["--desktop"]) => return seen(notice::notice(uid, true, false)),
         ("stop", []) if !root => stop(None),
         ("stop", ["--user", name]) if !root => Err(format!("another account's AI needs an administrator: sudo recagent stop --user {name}")),
         ("resume", [] | ["--user", _]) if !root => {
@@ -166,7 +167,7 @@ fn rules_of(args: &[OsString]) -> ExitCode {
         return if io::stdout().write_all(RULES.as_bytes()).is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     let json = args[..own].contains(&"--json");
-    let said = match question(&args).and_then(|ask| rules::ask(&ask)) {
+    let said = match question(&args).and_then(ask) {
         Ok(said) => said,
         Err(why) => return fail_rules(json, &why),
     };
@@ -192,6 +193,51 @@ fn fail_rules(json: bool, why: &str) -> ExitCode {
         say(why);
     }
     ExitCode::FAILURE
+}
+
+/// Asks the watcher, and says when the account does not have the program of the rule that is
+/// added or tried.
+fn ask(ask: Ask) -> Result<Said, String> {
+    // Only root adds and tries, and names the account then.
+    let Some(uid) = ask.uid else { return rules::ask(&ask) };
+    let whom = || if ask.other { account_name(uid) } else { "you".to_owned() };
+    let missing = |rule: &Rule| rule.arguments().into_iter().next().filter(|program| lacks(uid, program)).map(|program| list::plain(&program));
+    match &ask.what {
+        // Looked for before, because a try uses up one of the starts.
+        Do::Try(name) => {
+            let show = Ask { uid: ask.uid, other: ask.other, what: Do::Show(name.clone()) };
+            let shown = rules::ask(&show).ok().and_then(|said| said.rules).unwrap_or_default();
+            match shown.first().and_then(|shown| missing(&shown.rule)) {
+                Some(program) => Err(format!("{program} is not installed for {} yet, so the rule {name} was not tried and no start was used. Install it, then try again.", whom())),
+                None => rules::ask(&ask),
+            }
+        }
+        Do::Add(rule) => {
+            let mut said = rules::ask(&ask)?;
+            if let Some(program) = missing(rule).filter(|_| said.ok) {
+                said.text += &format!(" {program} is not installed for {} yet: install it before the event comes.", whom());
+            }
+            Ok(said)
+        }
+        _ => rules::ask(&ask),
+    }
+}
+
+/// Whether the account `uid` has no `program` where the start of a rule looks for it. A unit of
+/// that account's looks, so root follows none of their files and runs none. Not being able to
+/// tell is a no.
+fn lacks(uid: u32, program: &str) -> bool {
+    let Some(account) = account(uid) else { return false };
+    let mut look = Command::new("/usr/bin/systemd-run");
+    look.env_clear()
+        .args(["--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no"])
+        .arg(format!("--unit=recagent-find-{}.service", std::process::id()))
+        .args(["-p", &format!("User={uid}"), "-p", "WorkingDirectory=~", "-p", "NoNewPrivileges=yes", "-p", "RuntimeMaxSec=10"]);
+    for variable in agents::environment(&account) {
+        look.arg(OsString::from_vec([b"--setenv=", variable.as_bytes()].concat()));
+    }
+    look.args(["--", launch::START, "--find", program]).stdin(Stdio::null()).stderr(Stdio::null());
+    look.output().is_ok_and(|said| said.status.success() && said.stdout == b"missing\n")
 }
 
 /// What the arguments ask of the watcher.
@@ -307,18 +353,21 @@ fn in_words(said: &Said, all: bool, uid: u32, other: bool) -> String {
         let filter = rule.service.as_ref().or(rule.mount.as_ref()).map(|filter| format!(" {filter}")).unwrap_or_default();
         let agent = rule.agent.clone().unwrap_or_else(|| rule.command.join(" "));
         let (event, may) = (word(serde_json::to_value(rule.event)), word(serde_json::to_value(rule.may)));
+        let count = |number: usize| if number == 1 { "start" } else { "starts" };
         if !all {
-            text += &format!("{}: {} it starts {}, may {may}. {state}, {starts} of {} starts in 24 hours\n", rule.name, rule.when(), list::plain(&agent), rule.per_day);
+            text += &format!("{}: {} it starts {}, may {may}. {state}, {starts} of {} {} in 24 hours\n", rule.name, rule.when(), list::plain(&agent), rule.per_day, count(rule.per_day));
             continue;
         }
         text += &format!(
-            "Rule:          {}\nEvent:         {event}{filter}\nAgent:         {}\nMay:           {may}\nLimits:        {} min a run, {} min between starts, {} starts in 24 hours\nMade:          {}\nNow:           {state}, {starts} starts in the last 24 hours\nInstructions:\n{}\n",
+            "Rule:          {}\nEvent:         {event}{filter}\nAgent:         {}\nMay:           {may}\nLimits:        {} min a run, {} min between starts, {} {} in 24 hours\nMade:          {}\nNow:           {state}, {starts} {} in the last 24 hours\nInstructions:\n{}\n",
             rule.name,
             printable(&agent),
             rule.longest_minutes,
             rule.pause_minutes,
             rule.per_day,
+            count(rule.per_day),
             list::local(*added),
+            count(*starts),
             printable(rule.instructions.trim_end())
         );
     }

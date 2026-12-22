@@ -119,6 +119,10 @@ sudo recagent rules add web --event service_failed --service nginx --agent claud
     --instructions "Find out why nginx failed. Say what to do."
 ```
 
+`add` says when the account has no such program yet, and `try` then refuses
+without using up a start: a unit of the account's looks for it as a start does
+(`recagent-start --find`).
+
 `add`, `try` and `on` need root: in a mark sudo gives it, elsewhere the refusal
 names the command. `list`, `show`, `remove` and `off` do not. The account is the
 caller's, for root the one that called sudo, or `--user NAME`. `add --may fix`
@@ -194,10 +198,13 @@ send it over the network. A model on this computer itself cannot be reached, and
 
 ## recagent notice
 
-One line for each program that was started as the person's AI since they last saw
-it, and nothing when there is none. `/etc/profile.d/recagent-notice.sh` runs it in
-interactive login shells and `/etc/xdg/autostart/recagent-notice.desktop` with
-`--desktop`, through `notify-send`, where that is installed. It gives up after two
+When the person's AI is stopped, the sentence of `recagent list` that says so,
+each time. Then one line for each program that was started as the person's AI
+since they last saw it. Nothing when there is neither.
+`/etc/profile.d/recagent-notice.sh` runs it in interactive shells, with `--starts`,
+which leaves the stop out, in those that are no login shell, and `/etc/xdg/autostart/recagent-notice.desktop` with
+`--desktop`, through `notify-send`, where that is installed; a notification that
+says the stop stays until it is closed. It gives up after two
 seconds (30 on the desktop). What was shown is in
 `~/.local/state/recagent/seen`, so the person's own programs can hide it.
 

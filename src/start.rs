@@ -7,10 +7,13 @@
 //! tries the walls before it starts anything. AGENT is the agent program whose folder it copies,
 //! or empty.
 //!
+//! `recagent-start --find PROGRAM` runs as the person and prints `missing` when a start would not
+//! find the program. It starts nothing.
+//!
 //! `recagent-start --ended FILE` is the unit's ExecStopPost=, as root: it writes down how the
 //! program ended, from what systemd says in the environment.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::mem::ManuallyDrop;
@@ -18,7 +21,7 @@ use std::os::fd::FromRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitCode;
 
-use recagent::exec::become_program;
+use recagent::exec::{become_program, is_there};
 use recagent::mark::account;
 use recagent::{agents, look, power};
 use recagent::wire::{checked, Header, Request, HANDOVER, HEADER};
@@ -35,6 +38,10 @@ fn main() -> ExitCode {
             Ok(()) => return ExitCode::SUCCESS,
             Err(error) => (1, format!("how the program ended could not be written down: {error}")),
         },
+        ["--find", program] => {
+            find(program);
+            return ExitCode::SUCCESS;
+        }
         ["--look", agent] => look(agent),
         [unit] => start(unit),
         _ => (126, "the launcher starts this program. The command is `recagent run`".to_owned()),
@@ -42,6 +49,14 @@ fn main() -> ExitCode {
     // Standard error may be closed; the exit code still says it.
     let _ = writeln!(io::stderr(), "recagent: {why}");
     ExitCode::from(code)
+}
+
+fn find(program: &str) {
+    let path = std::env::var_os("PATH").map(|path| [b"PATH=", path.as_encoded_bytes()].concat());
+    let env: Vec<CString> = path.and_then(|path| CString::new(path).ok()).into_iter().collect();
+    if CString::new(program).is_ok_and(|program| !is_there(&program, &env)) {
+        let _ = writeln!(io::stdout(), "missing");
+    }
 }
 
 /// Becomes the program. It returns only when it could not: an exit code and a sentence.
