@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::list::plain;
 use crate::mark::{ai_owner, control_group, mark_owner, LOOK_SLICE};
@@ -23,6 +23,9 @@ use crate::{ledger, power, record, wire};
 const PATIENCE: Duration = Duration::from_secs(5);
 /// Killed units need no time but systemd's own.
 const ENDING: Duration = Duration::from_secs(15);
+/// A unit's ExecStopPost= still runs in its control group for some milliseconds after all of it
+/// was killed, and `systemctl stop` has been back before that was over.
+const SETTLING: Duration = Duration::from_secs(5);
 /// Where sudo-rs remembers who gave a password.
 const SUDO_RECORDS: &str = "/run/sudo-rs/ts";
 
@@ -125,7 +128,14 @@ fn kill_marks(uid: u32, wrong: &mut Vec<String>) -> Vec<String> {
     }
     let _ = systemctl(&["stop", "--", &all[0], &all[1]], ENDING);
 
-    let alive: Vec<String> = own().into_iter().filter(|unit| units.contains(unit) && !is_empty(unit)).collect();
+    let end = Instant::now() + SETTLING;
+    let alive = loop {
+        let alive: Vec<String> = own().into_iter().filter(|unit| units.contains(unit) && !is_empty(unit)).collect();
+        if alive.is_empty() || Instant::now() >= end {
+            break alive;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     if !alive.is_empty() {
         wrong.push(format!("these did not end: {}", alive.join(", ")));
     }
