@@ -1,0 +1,35 @@
+# One launcher for each `recagent run`. The AI itself runs in a unit of its own,
+# agent-<uid>-<n>.service, which systemd starts and which ends with this one, so
+# nothing here limits it.
+[Unit]
+Description=Launcher of one AI (%i)
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/libexec/recagent/recagent-launcher %n
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=recagent-launcher
+
+# It reads /proc of the caller and of process 1, so no ProtectProc= and no
+# namespace of processes or users; it makes a terminal, so no PrivateDevices=.
+NoNewPrivileges=yes
+# Its files' groups and the terminal's owner; the caller's /proc and whether it
+# still exists; a pipe that holds a whole request.
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_SYS_PTRACE CAP_KILL CAP_SYS_RESOURCE
+ProtectSystem=strict
+ReadWritePaths=/run/recagent -/var/lib/recagent
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

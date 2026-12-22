@@ -1,0 +1,22 @@
+# Installed and enabled in the base of every LevitateOS and EmberOS system.
+# `recagent run` asks here for a mark (docs/ai-accounts.md). Every account may
+# connect; the launcher decides who gets one. The folder is root's, so no other
+# program can take the name of the socket.
+[Unit]
+Description=Launcher of people's AIs
+
+[Socket]
+ListenStream=/run/recagent/launcher.sock
+SocketMode=0666
+DirectoryMode=0755
+Accept=yes
+# One connection lasts as long as its AI. By account, so that one that opens
+# many keeps no other from being served.
+MaxConnections=256
+MaxConnectionsPerSource=64
+# A flood slows the socket down for a moment (PollLimit*=, by default) and never
+# puts it out of service.
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target

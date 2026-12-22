@@ -5,11 +5,28 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "The check of the person's AI mark: whether sudo's caller is in one"
+description = "The person's AI mark: the launcher that starts a program in one, and the check sudo asks"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "recagent"
+path = "src/client.rs"
+
+[[bin]]
+name = "recagent-launcher"
+path = "src/launcher.rs"
+
+[[bin]]
+name = "recagent-start"
+path = "src/start.rs"
 
 [[bin]]
 name = "recagent-check"
-path = "src/main.rs"
+path = "src/check.rs"
 
 [dependencies]
 libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
