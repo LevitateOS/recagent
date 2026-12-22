@@ -18,7 +18,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::mark::unit_owner;
+use crate::mark::ai_owner;
 use crate::systemd::{is_running, property, show, systemctl, QUESTION};
 
 /// What there was at the open of each sudo, `<uid>-<pid>-<start time>`.
@@ -33,8 +33,11 @@ const PLACES: [&str; 3] = ["/etc/systemd/system", "/run/systemd/system", "/usr/l
 const KINDS: [&str; 5] = ["service", "timer", "socket", "path", "scope"];
 /// How long the units may take to stop. Then they are killed.
 const PATIENCE: Duration = Duration::from_secs(10);
-/// The launcher's and the stop switch's own units.
-const OURS: [&str; 2] = ["recagent@.service", "recagent-stop@.service"];
+/// The launcher's, the stop switch's and the watcher's own units. An AI that makes a rule starts
+/// the last one through its sudo.
+const OURS: [&str; 3] = ["recagent@.service", "recagent-stop@.service", "recagent-watch.service"];
+/// The transient units of the watcher, which are bound to it (`crate::watch`).
+const WATCHERS: [&str; 2] = ["recagent-events-", "recagent-tell-"];
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct System {
@@ -165,7 +168,7 @@ fn settle(uid: u32, now: &System, ends: impl Fn(&str) -> bool) -> io::Result<()>
         // Another one may have closed it just now.
         let Ok(text) = fs::read(format!("{OPEN}/{sudo}")) else { continue };
         let Ok(then) = serde_json::from_slice::<System>(&text) else { continue };
-        units.extend(now.running.difference(&then.running).filter(|unit| unit_owner(unit).is_none()).cloned());
+        units.extend(now.running.difference(&then.running).filter(|unit| ai_owner(unit).is_none()).cloned());
         // Turning on what ran before, and is not the AI's, does not make it the AI's. What the
         // AI started in an earlier sudo ran before this one too, so it does then.
         let started = read(STARTED, uid)?;
@@ -262,7 +265,7 @@ pub fn stop(uid: u32) -> Stopped {
     // A template stands for the units made from it.
     let names: Vec<String> = started.union(&filed).map(|unit| unit.replace("@.", "@*.")).collect();
 
-    let running = |errors: &mut Vec<String>| match show("Id,LoadState,ActiveState,UnitFileState,FragmentPath,Slice", &names) {
+    let running = |errors: &mut Vec<String>| match show("Id,LoadState,ActiveState,UnitFileState,FragmentPath,Slice,BindsTo", &names) {
         Ok(units) => units,
         Err(error) => {
             errors.push(format!("systemd did not say what runs ({error})"));
@@ -313,17 +316,18 @@ pub fn stop(uid: u32) -> Stopped {
 }
 
 /// Whether the unit is no AI's though it came while one had a sudo open: a login session and
-/// the person's service manager, another mark, another launcher or stop switch, or a unit of
-/// the release that starts by itself (something asks for it, or it is turned on) and that the
-/// AI did not turn on.
+/// the person's service manager, another AI, another launcher or stop switch, the watcher
+/// and what is bound to it, or a unit of the release that starts by itself (something asks for
+/// it, or it is turned on) and that the AI did not turn on.
 fn is_the_systems(unit: &HashMap<String, String>, filed: &BTreeSet<String>) -> bool {
     let id = property(unit, "Id");
     // Instances of our templates serve other marks and other accounts. The file they are made
     // from says which they are, wherever it is installed, unless the AI made that file itself.
     let template = unit_of(property(unit, "FragmentPath"));
     property(unit, "Slice").starts_with("user-")
-        || unit_owner(id).is_some()
+        || ai_owner(id).is_some()
         || (OURS.contains(&template) && !filed.contains(template))
+        || (WATCHERS.iter().any(|name| id.starts_with(name)) && property(unit, "BindsTo") == "recagent-watch.service")
         || (matches!(property(unit, "UnitFileState"), "static" | "enabled")
             && Path::new(property(unit, "FragmentPath")).starts_with("/usr/lib/systemd")
             && !filed.contains(id))

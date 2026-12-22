@@ -1,10 +1,11 @@
-//! `recagent list`: the marks that run now, as systemd has them, with what the record says of
+//! `recagent list`: the AIs that run now, as systemd has them, with what the record says of
 //! their start.
 
 use std::ffi::CStr;
 use std::io;
 
-use crate::mark::{account_name, unit_owner};
+use crate::launch::May;
+use crate::mark::{account_name, ai_owner, unit_owner, LOOK_SLICE};
 use crate::systemd::{is_running, property, show};
 use crate::{power, record};
 
@@ -17,6 +18,10 @@ struct Mark {
     program: Option<String>,
     /// Seconds since 1970.
     since: Option<u64>,
+    /// The rule that started it. Null when a person did, or as for `program`.
+    rule: Option<String>,
+    /// `fix`: it is in a mark and has root through sudo. `look`: neither.
+    may: May,
 }
 
 #[derive(serde::Serialize)]
@@ -34,7 +39,7 @@ pub fn list(uid: u32, everybody: bool, json: bool) -> io::Result<String> {
         return Ok(serde_json::to_string(&answer)? + "\n");
     }
     let mut text = String::new();
-    if let Some(why) = power::refusal(uid) {
+    if let Some(why) = power::refusal(uid, false) {
         text += &format!("{why}\n");
     }
     if marks.is_empty() {
@@ -43,7 +48,10 @@ pub fn list(uid: u32, everybody: bool, json: bool) -> io::Result<String> {
     }
     let mut rows = vec![["SINCE", "ACCOUNT", "PROGRAM", "UNIT"].map(str::to_owned)];
     rows.extend(marks.into_iter().map(|mark| {
-        let program = mark.program.map_or_else(|| "not known".to_owned(), |program| plain(&program));
+        let mut program = mark.program.map_or_else(|| "not known".to_owned(), |program| plain(&program));
+        if let Some(rule) = mark.rule {
+            program += &format!(" (rule {}, may {})", plain(&rule), if mark.may == May::Fix { "fix" } else { "look" });
+        }
         [mark.since.map_or_else(|| "-".to_owned(), local), mark.account, program, mark.unit]
     }));
     let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0);
@@ -55,17 +63,18 @@ pub fn list(uid: u32, everybody: bool, json: bool) -> io::Result<String> {
 }
 
 fn running(uid: Option<u32>) -> io::Result<Vec<Mark>> {
-    let pattern = uid.map_or_else(|| "agent-*.service".to_owned(), |uid| format!("agent-{uid}-*.service"));
-    let units = show("Id,Slice,ActiveState,ActiveEnterTimestamp", &[pattern])?;
+    let whose = uid.map_or_else(|| "*".to_owned(), |uid| format!("{uid}-*"));
+    let patterns = ["agent", "look"].map(|kind| format!("{kind}-{whose}.service"));
+    let units = show("Id,Slice,ActiveState,ActiveEnterTimestamp", &patterns)?;
     // Without the record there is still what systemd says.
     let boot = record::boot()?;
     let starts = record::starts().unwrap_or_default();
     let mut marks: Vec<Mark> = units
         .iter()
-        .filter(|unit| property(unit, "Slice") == "agent.slice" && is_running(unit))
+        .filter(|unit| matches!(property(unit, "Slice"), "agent.slice" | LOOK_SLICE) && is_running(unit))
         .filter_map(|unit| {
             let name = property(unit, "Id");
-            let uid = unit_owner(name)?;
+            let uid = ai_owner(name)?;
             let start = starts.iter().rfind(|start| start.unit == name && start.boot == boot);
             let entered = property(unit, "ActiveEnterTimestamp").strip_prefix('@').and_then(|time| time.parse().ok());
             Some(Mark {
@@ -74,6 +83,8 @@ fn running(uid: Option<u32>) -> io::Result<Vec<Mark>> {
                 account: account_name(uid),
                 program: start.map(|start| start.program.clone()),
                 since: entered.or(start.map(|start| start.time)),
+                rule: start.and_then(|start| start.rule.clone()),
+                may: if unit_owner(name).is_some() { May::Fix } else { May::Look },
             })
         })
         .collect();

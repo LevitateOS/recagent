@@ -9,9 +9,9 @@ password inside it.
 
 | Program | Who runs it | What it does |
 |---|---|---|
-| `/usr/bin/recagent` | the person | `recagent run PROGRAM [ARGUMENT...]` starts a program in a mark; `list`, `stop`, `resume` and `notice` |
-| `/usr/libexec/recagent/recagent-launcher` | systemd, as root, for each connection | decides, records, starts the unit; with `--stop` it is the stop switch |
-| `/usr/libexec/recagent/recagent-start` | systemd, in the mark | as the person: becomes the program; as root, `--ended`: notes how it ended |
+| `/usr/bin/recagent` | the person | `recagent run PROGRAM [ARGUMENT...]` starts a program in a mark; `list`, `stop`, `resume`, `notice` and `rules` |
+| `/usr/libexec/recagent/recagent-launcher` | systemd, as root, for each connection | decides, records, starts the unit; with `--stop` it is the stop switch, and with `--watch` the watcher of the rules |
+| `/usr/libexec/recagent/recagent-start` | systemd, in the mark | as the person: becomes the program, with `--look` behind the walls below; as root, `--ended`: notes how it ended |
 | `/usr/libexec/recagent/recagent-check` | sudo's PAM stack | says whether the caller is in a mark, and notes what a sudo in one leaves behind |
 
 ## recagent run
@@ -54,10 +54,10 @@ program's name and the number of its arguments, not their text.
 
 ## recagent list
 
-The marks that run now, from systemd, with the program from the record: the
-account's own, or with `--all` everybody's. It needs no root. Outside `wheel` the
+The AIs that run now, in a mark or to look only, from systemd, with the program and
+the rule from the record: the account's own, or with `--all` everybody's. It needs no root. Outside `wheel` the
 record is closed and the program is "not known". `--json` prints
-`{"on": true, "marks": [{"unit", "uid", "account", "program", "since"}]}`, with
+`{"on": true, "marks": [{"unit", "uid", "account", "program", "since", "rule", "may"}]}`, with
 `since` in seconds since 1970; `on` says whether the caller's AI may work.
 
 ## recagent stop, sudo recagent resume
@@ -68,7 +68,7 @@ The socket is not the launcher's, because an AI that holds all its account's
 connections there must not keep the person from stopping it. In this order root
 
 1. writes that the AI is off, on the disk;
-2. kills every mark of the account with `cgroup.kill`, and the login sessions
+2. kills every mark of the account and every AI that may only look with `cgroup.kill`, and the login sessions
    opened from inside one (`sudo su -`);
 3. stops the units on the account's ledger, and kills those that take longer than
    ten seconds;
@@ -82,7 +82,9 @@ for step 2.
 
 While it is off the launcher refuses and `recagent-check auth` says no.
 `sudo recagent resume` turns it on again. An administrator does both for another
-account with `--user NAME`.
+account with `--user NAME`. A command that recagent names is one its reader can
+use: with `--user NAME` when it is about another account, and for an account
+outside `wheel` as what an administrator runs.
 
 ### The ledger
 
@@ -95,8 +97,8 @@ there, sudo goes on.
 It goes by time, not by who asked systemd:
 
 - What anybody else starts while the AI has a sudo open counts as the AI's. A
-  long root shell in a mark makes that likely. Login sessions, other marks and
-  the release's own units that start by themselves are left alone.
+  long root shell in a mark makes that likely. Login sessions, other AIs, the
+  watcher of the rules with what is bound to it, and the release's own units that start by themselves are left alone.
 - What the AI's units start later by themselves is missed, and so are a unit
   that ran before and got another file, cron and at jobs, and what the AI starts
   without sudo in the person's own service manager (`systemd-run --user`), which
@@ -106,6 +108,89 @@ It goes by time, not by who asked systemd:
 
 A unit that recmcp starts for a call from inside a mark comes from a sudo of that
 mark, so it is on the ledger.
+
+## recagent rules
+
+A rule starts an agent by itself when something happens, with nobody there
+(`docs/ai-accounts.md`, section 14). `recagent rules --help` has every option.
+
+```
+sudo recagent rules add web --event service_failed --service nginx --agent claude \
+    --instructions "Find out why nginx failed. Say what to do."
+```
+
+`add`, `try` and `on` need root: in a mark sudo gives it, elsewhere the refusal
+names the command. `list`, `show`, `remove` and `off` do not. The account is the
+caller's, for root the one that called sudo, or `--user NAME`. `add --may fix`
+is refused for an account outside `wheel`. `off` stays when the last rule is
+removed.
+
+`--json` prints `{"ok", "text"}` and ends with 1 when `ok` is false. `list` and
+`show` add `on`, `stopped` and `rules`: `[{"rule": {"name", "event", "service"?,
+"mount"?, "agent"? or "command"?, "instructions", "may", "longest_minutes",
+"pause_minutes", "per_day"}, "added", "starts", "state"}]`, with `state` one of
+`ready`, `running`, `waiting` and `resting`.
+
+| Program | How a rule starts it | `look` |
+|---|---|---|
+| `claude` | `claude -p --dangerously-skip-permissions` | yes |
+| `codex` | `codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox -` | yes |
+| `opencode` | `opencode run --standalone --auto` | no: it needs a server of its own on 127.0.0.1 |
+| `-- COMMAND` | as it is | yes |
+
+Each reads the instructions on standard input, and after them the event, as a line
+of JSON that is named as data. The environment is made from the account; what is set
+in `~/.bashrc` alone is not there. What the agent says is in the journal under
+`recagent-NAME`.
+
+### The watcher
+
+`recagent-watch.service` runs while there is a rule or the rules of an account are
+off (`recagent-watch.path`) or somebody asks (`recagent-rules.socket`), and ends
+ten seconds after that, when its agents have ended and its messages are sent.
+It runs `recmcp events` as an account of its own that can read the journal, checks
+every field, and drops a line with anything else in it. A failed unit of an AI or
+of recagent wakes nobody.
+
+- One agent of an account runs at a time, and the others wait. A rule that waits
+  keeps its newest event. A restart of the watcher forgets what waits.
+- The starts of the last 24 hours are written before each start, so the limits hold
+  over a restart. A rule at its limit says until when it rests, once in 24 hours.
+- What was so already when the watcher starts wakes a rule once in a boot. In the
+  boot in which the rule was made, what was so before it does not wake it; for a
+  release or a disk, whose time is that of the look, that is everything the
+  watcher finds already there.
+- Before a start, after its end, and for a new rule the person gets a message through
+  `recmcp tell`. No start, record or other rule waits for it; the message of the
+  end is sent after that of the start.
+- The record gets a line for each new or removed rule, and the starts and ends that
+  a mark has, with the rule and the event.
+
+| File | |
+|---|---|
+| `/run/recagent/rules.sock` | the socket, for everybody; the kernel says who asks |
+| `/var/lib/recagent/rules/<uid>.json` | that account's rules, for root alone. When it is not as it should be, none of them starts anything |
+
+### `--may fix` and `--may look`
+
+`fix` is a mark, made in the same way as for `recagent run`, wheel included.
+
+`look` is the unit `/agentlook.slice/look-<uid>-<n>.service`: the person, with no
+mark, no `agentmark` and no way to root. The whole file system is read-only; `/run`,
+`/tmp`, `/var/tmp` and the shared memory are new and empty; it sees its own processes
+alone, has no terminal, and can make no Unix socket, no namespace and no connection to
+this computer. So it cannot ask another program to act for it. `recagent-start` tries
+the walls first and starts nothing when one does not hold, because systemd passes over
+a limit that the kernel lacks.
+
+The agent program gets a copy of its settings and sign-in in `/run/agent`, which is
+gone when it ends. The copy cannot renew the sign-in: a renewal works once, and would
+sign the person out. An agent whose sign-in has run out fails until the person has
+used the program again.
+
+What `look` does not close: it can read what the person can read, but `~/.ssh`, and
+send it over the network. A model on this computer itself cannot be reached, and
+`systemctl` does not answer.
 
 ## recagent notice
 

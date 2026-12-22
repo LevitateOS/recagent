@@ -61,9 +61,12 @@ pub fn notice(uid: u32, desktop: bool) -> io::Result<()> {
 
 /// One for each program, the last one started first.
 fn lines(new: &[Start]) -> String {
-    let mut programs: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    let mut programs: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     for start in new {
-        let name = start.program.rsplit('/').next().unwrap_or(&start.program);
+        let mut name = plain(start.program.rsplit('/').next().unwrap_or(&start.program));
+        if let Some(rule) = &start.rule {
+            name += &format!(" by the rule {}", plain(rule));
+        }
         let (count, last) = programs.entry(name).or_default();
         *count += 1;
         *last = start.time.max(*last);
@@ -72,8 +75,8 @@ fn lines(new: &[Start]) -> String {
     programs.sort_by_key(|&(_, (_, last))| std::cmp::Reverse(last));
     let mut text = String::new();
     for (name, (count, last)) in programs.iter().take(NAMED) {
-        let times = if *count == 1 { "once".to_owned() } else { format!("{count} times") };
-        text += &format!("Started as your AI: {}, {times}, last at {}\n", plain(name), local(*last));
+        let times = if *count == 1 { "at".to_owned() } else { format!("{count} times, last at") };
+        text += &format!("Started as your AI: {name}, {times} {}\n", local(*last));
     }
     if programs.len() > NAMED {
         text += &format!("Started as your AI: {} other programs\n", programs.len() - NAMED);

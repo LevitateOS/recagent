@@ -1,0 +1,11 @@
+# Installed and enabled in the base of every LevitateOS and EmberOS system. The
+# watcher runs while there is a rule, from the start of the computer on.
+[Unit]
+Description=Look for rules that start people's AIs
+
+[Path]
+DirectoryNotEmpty=/var/lib/recagent/rules
+Unit=recagent-watch.service
+
+[Install]
+WantedBy=paths.target

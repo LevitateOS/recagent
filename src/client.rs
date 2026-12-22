@@ -11,8 +11,11 @@ use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 use recagent::exec::become_program;
-use recagent::mark::{account_id, account_name, in_own_mark};
+use recagent::mark::{account_id, account_name, in_own_mark, is_admin, next_step};
 use recagent::wire::{self, checked, is_terminal, Request};
+use recagent::events::{Kind, KINDS};
+use recagent::launch::May;
+use recagent::rules::{self, Ask, Do, Rule, Said, Shown};
 use recagent::{list, notice, power};
 
 const HELP: &str = "\
@@ -20,28 +23,68 @@ Usage: recagent run PROGRAM [ARGUMENT...]
        recagent list [--all] [--json]
        recagent stop
        sudo recagent resume
+       recagent rules ...
 
-run     Starts PROGRAM as your AI: sudo inside it asks for no password. It runs as you, in
-        this folder and with this environment, on a terminal of its own. It and everything it
-        started end when it ends, or when this command does. Only an administrator's AI can be
-        started so.
+run     Starts PROGRAM as your AI: sudo inside it asks for no password. It runs
+        as you, in this folder and with this environment, on a terminal of its
+        own. It and everything it started end when it ends, or when this command
+        does. Only an administrator's AI can be started so.
 list    Your AIs that run now. --all: everybody's.
-stop    Ends all of them at once, and the services and timers they started with sudo. None can
-        be started until you turn it on again. It asks for no password.
+stop    Ends all of them at once, and the services and timers they started with
+        sudo. None can be started until you turn it on again. It asks for no
+        password.
 resume  Turns it on again.
+rules   What starts an AI by itself when something happens.
+        `recagent rules --help` says more.
 
-An administrator can do both for somebody else: sudo recagent stop --user NAME, and
-sudo recagent resume --user NAME. `recagent notice` shows what was started since it last did;
-it runs when you log in.
+An administrator can stop and resume the AI of somebody else:
+sudo recagent stop --user NAME, and sudo recagent resume --user NAME.
+`recagent notice` shows what was started since it last did; it runs when you log
+in.
 
 Every start is written to /var/lib/recagent/marks.
 
-The exit status of `run` is the program's own, or 128 and the number of the signal that ended
-it. 125 means that recagent did not start it, 126 that it cannot be run, 127 that there is no
-such program. The other commands end with 0 when they did all of it, else with 1.
+The exit status of `run` is the program's own, or 128 and the number of the
+signal that ended it. 125 means that recagent did not start it, 126 that it
+cannot be run, 127 that there is no such program. The other commands end with 0
+when they did all of it, else with 1.
 
   -h, --help     this text
   -V, --version  the version
+";
+
+const RULES: &str = "\
+Usage: recagent rules [list]
+       recagent rules show NAME
+       recagent rules remove NAME
+       recagent rules off
+       sudo recagent rules on
+       sudo recagent rules try NAME
+       sudo recagent rules add NAME --event EVENT --agent AGENT [OPTION...]
+       sudo recagent rules add NAME --event EVENT [OPTION...] -- COMMAND...
+
+A rule starts an AI by itself when something happens, with nobody there.
+
+EVENT  service_failed, disk_nearly_full, release_available or root_fell_back
+AGENT  claude, codex or opencode; or after -- any command that reads its
+       instructions on standard input
+
+`add` reads the instructions from standard input, or takes them from
+--instructions TEXT. A rule with the same name is replaced. Its options:
+  --service NAME  only when this service fails
+  --mount FOLDER  only when the disk that is mounted here is nearly full
+  --may look      it reads and changes nothing (the default; not with opencode)
+  --may fix       it has root through sudo, to repair things
+  --longest MIN   minutes one run may take (default 20)
+  --pause MIN     minutes between two starts (default 10)
+  --per-day N     starts in 24 hours (default 3)
+
+remove, off  need no password. What runs already goes on; `recagent stop` ends
+             it.
+try          starts the agent now, with a made-up event. It counts as a start.
+
+With --json every answer is one object. An administrator can add --user NAME to
+each.
 ";
 
 /// The exit status when the program was not started.
@@ -55,6 +98,7 @@ fn main() -> ExitCode {
     let said = match first {
         Some("-h" | "--help" | "help") => io::stdout().write_all(HELP.as_bytes()),
         Some("-V" | "--version") => writeln!(io::stdout(), "recagent {}", env!("CARGO_PKG_VERSION")),
+        Some("run") if matches!(args.get(1).and_then(|arg| arg.to_str()), Some("-h" | "--help")) => io::stdout().write_all(HELP.as_bytes()),
         Some("run") => {
             let program = args[1..].strip_prefix(&[OsString::from("--")]).unwrap_or(&args[1..]);
             return match program.first() {
@@ -62,8 +106,10 @@ fn main() -> ExitCode {
                 _ => fail("name the program to start, as in: recagent run claude"),
             };
         }
+        Some("rules") => return rules_of(&args[1..]),
         Some(command @ ("list" | "stop" | "resume" | "notice")) => return look_after(command, &args[1..]),
-        _ => return fail("the command is `recagent run PROGRAM`. `recagent --help` says more."),
+        None if args.is_empty() => io::stdout().write_all(HELP.as_bytes()),
+        _ => return fail(&format!("there is no command `{}`. `recagent --help` shows them.", list::plain(&args[0].to_string_lossy()))),
     };
     if said.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
@@ -78,8 +124,7 @@ fn fail(why: &str) -> ExitCode {
 /// The commands but `run`.
 fn look_after(command: &str, args: &[OsString]) -> ExitCode {
     let args: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap_or("?")).collect();
-    // SAFETY: neither has preconditions or can fail.
-    let (uid, root) = unsafe { (libc::getuid(), libc::geteuid() == 0) };
+    let (uid, root) = (caller(), is_root());
     let done = match (command, &args[..]) {
         ("list", options) if options.iter().all(|option| matches!(*option, "--all" | "--json")) => {
             list::list(uid, options.contains(&"--all"), options.contains(&"--json"))
@@ -89,7 +134,14 @@ fn look_after(command: &str, args: &[OsString]) -> ExitCode {
         ("notice", ["--desktop"]) => return seen(notice::notice(uid, true)),
         ("stop", []) if !root => stop(None),
         ("stop", ["--user", name]) if !root => Err(format!("another account's AI needs an administrator: sudo recagent stop --user {name}")),
-        ("resume", [] | ["--user", _]) if !root => Err(format!("this needs your password: {}", ["sudo recagent resume"].iter().chain(&args).copied().collect::<Vec<_>>().join(" "))),
+        ("resume", [] | ["--user", _]) if !root => {
+            let typed = ["sudo recagent resume"].iter().chain(&args).copied().collect::<Vec<_>>().join(" ");
+            Err(match (is_admin(uid), args.is_empty()) {
+                (true, _) => format!("this needs your password: {typed}"),
+                (false, true) => next_step("this needs an administrator", &typed, uid, false),
+                (false, false) => format!("this needs an administrator, who runs: {typed}"),
+            })
+        }
         ("stop", [] | ["--user", _]) => whose(args.get(1).copied()).and_then(|uid| stop(Some(uid))),
         ("resume", [] | ["--user", _]) => whose(args.get(1).copied()).and_then(resume),
         _ => Err(format!("`recagent {command}` does not know that. `recagent --help` says more.")),
@@ -104,16 +156,206 @@ fn look_after(command: &str, args: &[OsString]) -> ExitCode {
     }
 }
 
+// ---------------------------------------------------------------- the rules
+
+fn rules_of(args: &[OsString]) -> ExitCode {
+    let args: Option<Vec<&str>> = args.iter().map(|arg| arg.to_str()).collect();
+    let Some(args) = args else { return fail_rules(false, "the arguments are not text.") };
+    let own = args.iter().position(|&arg| arg == "--").unwrap_or(args.len());
+    if args[..own].iter().any(|arg| matches!(*arg, "-h" | "--help")) {
+        return if io::stdout().write_all(RULES.as_bytes()).is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    let json = args[..own].contains(&"--json");
+    let said = match question(&args).and_then(|ask| rules::ask(&ask)) {
+        Ok(said) => said,
+        Err(why) => return fail_rules(json, &why),
+    };
+    if !said.ok {
+        return fail_rules(json, &said.text);
+    }
+    let text = if json {
+        serde_json::to_string(&said).unwrap_or_default() + "\n"
+    } else {
+        // The question was right, so the account is there.
+        let user = args.iter().position(|&arg| arg == "--user").and_then(|at| args.get(at + 1));
+        let uid = if is_root() { whose(user.copied()).unwrap_or(0) } else { caller() };
+        in_words(&said, args.first() == Some(&"show"), uid, uid != caller())
+    };
+    if io::stdout().write_all(text.as_bytes()).is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn fail_rules(json: bool, why: &str) -> ExitCode {
+    if json {
+        let said = Said { text: why.to_owned(), ..Said::default() };
+        let _ = writeln!(io::stdout(), "{}", serde_json::to_string(&said).unwrap_or_default());
+    } else {
+        say(why);
+    }
+    ExitCode::FAILURE
+}
+
+/// What the arguments ask of the watcher.
+fn question(args: &[&str]) -> Result<Ask, String> {
+    let mut words = Vec::new();
+    let mut options: Vec<(&str, &str)> = Vec::new();
+    let mut command = Vec::new();
+    let mut rest = args.iter();
+    while let Some(&arg) = rest.next() {
+        match arg {
+            "--json" => {}
+            "--" => command = rest.by_ref().map(|&arg| arg.to_owned()).collect(),
+            "--user" | "--event" | "--service" | "--mount" | "--agent" | "--instructions" | "--may" | "--longest" | "--pause" | "--per-day" => {
+                let value = rest.next().ok_or_else(|| format!("{arg} needs a value. `recagent rules --help` says more."))?;
+                if options.iter().any(|(name, _)| *name == arg) {
+                    return Err(format!("{arg} is there twice."));
+                }
+                options.push((arg, value));
+            }
+            word if !word.starts_with('-') => words.push(word),
+            _ => return Err(format!("{arg} is no option. `recagent rules --help` says more.")),
+        }
+    }
+    let option = |name: &str| options.iter().find(|(known, _)| *known == name).map(|(_, value)| *value);
+    let what = words.first().copied().unwrap_or("list");
+    if what != "add" && (!command.is_empty() || options.iter().any(|(name, _)| *name != "--user")) {
+        return Err(format!("`recagent rules {what}` takes no such option. `recagent rules --help` says more."));
+    }
+
+    let root = is_root();
+    if !root && (matches!(what, "add" | "on" | "try") || option("--user").is_some()) {
+        let why = if matches!(what, "add" | "on" | "try") { "a rule starts an AI later, so this needs root" } else { "the rules of another account need an administrator" };
+        let administrator = is_admin(caller());
+        let mut typed = words.join(" ");
+        let user = option("--user").map(str::to_owned).or_else(|| (!administrator).then(|| account_name(caller())));
+        if let Some(user) = user {
+            typed += &format!(" --user {user}");
+        }
+        if what == "add" {
+            typed += " ...";
+        }
+        let who = match what {
+            _ if administrator => "Run the same with sudo",
+            "add" => "An administrator can make it",
+            _ => "An administrator runs",
+        };
+        return Err(format!("{why}. {who}: sudo recagent rules {}", typed.trim_start()));
+    }
+    let uid = if root { Some(whose(option("--user"))?) } else { None };
+    let other = uid.is_some_and(|uid| uid != caller());
+
+    let what = match words[..] {
+        [] | ["list"] => Do::List,
+        ["off"] => Do::Off,
+        ["on"] => Do::On,
+        ["show", name] => Do::Show(name.to_owned()),
+        ["remove", name] => Do::Remove(name.to_owned()),
+        ["try", name] => Do::Try(name.to_owned()),
+        ["add", name] => {
+            let number = |name: &str, usual: u64| match option(name) {
+                None => Ok(usual),
+                Some(text) => text.parse().map_err(|_| format!("{name} needs a whole number.")),
+            };
+            let event = option("--event").and_then(Kind::parse).ok_or_else(|| format!("name the event: --event with one of {KINDS}."))?;
+            let may = match option("--may") {
+                None | Some("look") => May::Look,
+                Some("fix") => May::Fix,
+                Some(_) => return Err("--may is look or fix.".to_owned()),
+            };
+            let text = |name: &str| option(name).map(str::to_owned);
+            let mut rule = Rule {
+                name: name.to_owned(),
+                event,
+                service: text("--service"),
+                mount: text("--mount"),
+                agent: text("--agent"),
+                command,
+                instructions: text("--instructions").unwrap_or_else(|| "?".to_owned()),
+                may,
+                longest_minutes: number("--longest", 20)?,
+                pause_minutes: number("--pause", 10)?,
+                per_day: usize::try_from(number("--per-day", 3)?).unwrap_or(usize::MAX),
+            };
+            // Before it waits for the instructions.
+            rule = rule.checked()?;
+            if option("--instructions").is_none() {
+                if is_terminal(0) {
+                    say(&format!("type the instructions for {}, and end them with Ctrl+D on a line of its own:", rule.agent.as_deref().unwrap_or("the command").trim()));
+                }
+                let mut read = Vec::new();
+                io::stdin().take(rules::LARGEST).read_to_end(&mut read).map_err(|error| format!("the instructions could not be read ({error})."))?;
+                rule.instructions = String::from_utf8(read).map_err(|_| "the instructions are not text.".to_owned())?;
+                rule = rule.checked()?;
+            }
+            Do::Add(Box::new(rule))
+        }
+        _ => return Err("`recagent rules` does not know that. `recagent rules --help` says more.".to_owned()),
+    };
+    Ok(Ask { uid, other, what })
+}
+
+fn in_words(said: &Said, all: bool, uid: u32, other: bool) -> String {
+    let mut text = if said.text.is_empty() { String::new() } else { said.text.clone() + "\n" };
+    let Some(shown) = &said.rules else { return text };
+    if said.on == Some(false) {
+        text += &format!("The rules are off. {}\n", next_step("To turn them on", "sudo recagent rules on", uid, other));
+    }
+    if shown.is_empty() {
+        text += "There is no rule. `recagent rules --help` says how to make one.\n";
+    }
+    for Shown { rule, added, starts, state } in shown {
+        let word = |value: serde_json::Result<serde_json::Value>| value.ok().and_then(|name| name.as_str().map(str::to_owned)).unwrap_or_default();
+        let filter = rule.service.as_ref().or(rule.mount.as_ref()).map(|filter| format!(" {filter}")).unwrap_or_default();
+        let agent = rule.agent.clone().unwrap_or_else(|| rule.command.join(" "));
+        let (event, may) = (word(serde_json::to_value(rule.event)), word(serde_json::to_value(rule.may)));
+        if !all {
+            text += &format!("{}: {} it starts {}, may {may}. {state}, {starts} of {} starts in 24 hours\n", rule.name, rule.when(), list::plain(&agent), rule.per_day);
+            continue;
+        }
+        text += &format!(
+            "Rule:          {}\nEvent:         {event}{filter}\nAgent:         {}\nMay:           {may}\nLimits:        {} min a run, {} min between starts, {} starts in 24 hours\nMade:          {}\nNow:           {state}, {starts} starts in the last 24 hours\nInstructions:\n{}\n",
+            rule.name,
+            printable(&agent),
+            rule.longest_minutes,
+            rule.pause_minutes,
+            rule.per_day,
+            list::local(*added),
+            printable(rule.instructions.trim_end())
+        );
+    }
+    text
+}
+
+/// Text for a terminal: an AI may have written it.
+fn printable(text: &str) -> String {
+    text.chars().map(|letter| if letter.is_control() && !matches!(letter, '\n' | '\t') { '?' } else { letter }).collect()
+}
+
 /// A login goes on whatever became of the notice.
 fn seen(result: io::Result<()>) -> ExitCode {
     if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The account of the person at the keyboard: behind sudo the one that called it, and 0 when
+/// that is root itself.
+fn caller() -> u32 {
+    if is_root() {
+        std::env::var("SUDO_UID").ok().and_then(|uid| uid.parse().ok()).unwrap_or(0)
+    } else {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        unsafe { libc::getuid() }
+    }
 }
 
 /// For root: the account it names, else the one that called sudo.
 fn whose(name: Option<&str>) -> Result<u32, String> {
     let uid = match name {
         Some(name) => CString::new(name).ok().and_then(|name| account_id(&name)).ok_or(format!("there is no account {name}."))?,
-        None => std::env::var("SUDO_UID").ok().and_then(|uid| uid.parse().ok()).unwrap_or(0),
+        None => caller(),
     };
     if uid == 0 {
         return Err("name the account whose AI it is: --user NAME".to_owned());
@@ -127,7 +369,8 @@ fn stop(uid: Option<u32>) -> Result<String, String> {
         format!("nothing was stopped: {} does not answer ({error}). An administrator can start it: sudo systemctl start recagent-stop.socket", wire::STOP_SOCKET)
     })?;
     if let Some(uid) = uid {
-        writeln!(&socket, "{uid}").map_err(|error| format!("nothing was stopped: the request could not be sent ({error})."))?;
+        let own = if uid == caller() { " own" } else { "" };
+        writeln!(&socket, "{uid}{own}").map_err(|error| format!("nothing was stopped: the request could not be sent ({error})."))?;
     }
     match wire::read_frame(&socket) {
         Ok((wire::STOPPED, text, _)) => Ok(String::from_utf8_lossy(&text).into_owned() + "\n"),
@@ -139,7 +382,8 @@ fn stop(uid: Option<u32>) -> Result<String, String> {
 fn resume(uid: u32) -> Result<String, String> {
     let name = account_name(uid);
     match power::turn_on(uid) {
-        Ok(true) => Ok(format!("{name}'s AI is on again. Start it with: recagent run PROGRAM\n")),
+        Ok(true) if uid == caller() => Ok(format!("{name}'s AI is on again. Start it with: recagent run PROGRAM\n")),
+        Ok(true) => Ok(format!("{name}'s AI is on again. {name} starts it with: recagent run PROGRAM\n")),
         Ok(false) => Ok(format!("{name}'s AI was on already.\n")),
         Err(error) => Err(format!("{name}'s AI could not be turned on again ({error}).")),
     }

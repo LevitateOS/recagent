@@ -7,6 +7,8 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 
+use crate::mark::{account_name, is_admin, next_step};
+
 const OFF: &str = "/var/lib/recagent/off";
 
 fn file(uid: u32) -> PathBuf {
@@ -25,11 +27,27 @@ pub fn is_on(uid: u32) -> io::Result<bool> {
     }
 }
 
-/// Why the AI of `uid` may not work: a sentence for that person, or nothing when it may.
-pub fn refusal(uid: u32) -> Option<String> {
+/// How the AI of `uid` is turned on again, for that person, or with `other` for root acting for
+/// somebody else.
+pub fn turn_on_again(uid: u32, other: bool) -> String {
+    if !other && is_admin(uid) {
+        "To turn it on again, run in your own terminal: sudo recagent resume (it asks for your password)".to_owned()
+    } else {
+        next_step("To turn it on again", "sudo recagent resume", uid, other)
+    }
+}
+
+/// How a sentence names that AI.
+pub fn whose_ai(uid: u32, other: bool) -> String {
+    if other { format!("{}'s AI", account_name(uid)) } else { "Your AI".to_owned() }
+}
+
+/// Why the AI of `uid` may not work: a sentence for that person, or with `other` for root acting
+/// for somebody else. Nothing when it may.
+pub fn refusal(uid: u32, other: bool) -> Option<String> {
     match is_on(uid) {
         Ok(true) => None,
-        Ok(false) => Some("Your AI is stopped. To turn it on again, run in your own terminal: sudo recagent resume (it asks for your password)".to_owned()),
+        Ok(false) => Some(format!("{} is stopped. {}", whose_ai(uid, other), turn_on_again(uid, other))),
         Err(error) => Some(format!("Whether your AI is stopped could not be read from {OFF} ({error}), so nothing was started. An administrator can make the folder again: sudo systemd-tmpfiles --create recagent.conf")),
     }
 }

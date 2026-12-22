@@ -6,9 +6,8 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{fchown, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
 
-use crate::mark::{group_id, unit_owner, ADMIN_GROUP, MARKS};
+use crate::mark::{ai_owner, control_group, group_id, ADMIN_GROUP};
 
 pub const RECORDS: &str = "/var/lib/recagent/marks";
 const OLDER: &str = "/var/lib/recagent/marks.1";
@@ -28,6 +27,8 @@ pub struct Start {
     pub unit: String,
     /// The line of an end has none, so it does not read as a start.
     pub program: String,
+    /// The rule that started it, when no person did.
+    pub rule: Option<String>,
 }
 
 pub fn boot() -> io::Result<String> {
@@ -82,7 +83,7 @@ fn begin_anew() -> io::Result<()> {
     let boot = boot()?;
     let mut file = open(OpenOptions::new().write(true).truncate(true), NEW)?;
     for (start, line) in lines()? {
-        let runs = start.boot == boot && unit_owner(&start.unit).is_some() && Path::new(MARKS).join(&start.unit).is_dir();
+        let runs = start.boot == boot && ai_owner(&start.unit).is_some() && control_group(&start.unit).is_dir();
         if runs {
             file.write_all(&line)?;
         }

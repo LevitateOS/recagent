@@ -1,0 +1,16 @@
+# Installed and enabled in the base of every LevitateOS and EmberOS system.
+# `recagent rules` asks here. Every account may connect; the watcher lets each see
+# its own rules and take them away, and lets root alone make them.
+[Unit]
+Description=Rules that start people's AIs
+
+[Socket]
+ListenStream=/run/recagent/rules.sock
+SocketMode=0666
+DirectoryMode=0755
+# A question starts the watcher, which ends again when there is no rule.
+Service=recagent-watch.service
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target

@@ -2,17 +2,25 @@
 //! launcher left for the unit, and becomes the program with exactly the arguments,
 //! environment, folder and umask of the one who asked.
 //!
-//! `recagent-start --ended UNIT` is the unit's ExecStopPost=, as root: it writes down how the
+//! `recagent-start --look AGENT` is the same behind the walls of `look` (`recagent::look`), which
+//! hide what the launcher leaves for a mark: there the request comes first on standard input. It
+//! tries the walls before it starts anything. AGENT is the agent program whose folder it copies,
+//! or empty.
+//!
+//! `recagent-start --ended FILE` is the unit's ExecStopPost=, as root: it writes down how the
 //! program ended, from what systemd says in the environment.
 
 use std::ffi::c_int;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::mem::ManuallyDrop;
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitCode;
 
 use recagent::exec::become_program;
-use recagent::power;
+use recagent::mark::account;
+use recagent::{agents, look, power};
 use recagent::wire::{checked, Header, Request, HANDOVER, HEADER};
 
 fn main() -> ExitCode {
@@ -23,10 +31,11 @@ fn main() -> ExitCode {
             println!("recagent-start {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        ["--ended", unit] => match ended(unit) {
+        ["--ended", file] => match ended(file) {
             Ok(()) => return ExitCode::SUCCESS,
-            Err(error) => (1, format!("how {unit} ended could not be written down: {error}")),
+            Err(error) => (1, format!("how the program ended could not be written down: {error}")),
         },
+        ["--look", agent] => look(agent),
         [unit] => start(unit),
         _ => (126, "the launcher starts this program. The command is `recagent run`".to_owned()),
     };
@@ -37,11 +46,38 @@ fn main() -> ExitCode {
 
 /// Becomes the program. It returns only when it could not: an exit code and a sentence.
 fn start(unit: &str) -> (u8, String) {
-    match prepare(unit) {
+    let request = File::open(format!("{HANDOVER}/{unit}")).and_then(|mut pipe| read(&mut pipe));
+    become_it(request.map_err(|error| ("the launcher's request could not be read".to_owned(), error)).and_then(prepare))
+}
+
+fn look(agent: &str) -> (u8, String) {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let Some(account) = account(unsafe { libc::getuid() }) else {
+        return (125, "this account does not exist".to_owned());
+    };
+    if let Err(why) = look::check(&account.home) {
+        return (125, format!("the walls of `look` do not hold on this system ({why}), so nothing was started"));
+    }
+    // SAFETY: descriptor 0 is open (Rust's start-up sees to that); it is never closed here,
+    // because the program reads the rest of it.
+    let mut input = ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
+    let request = read(&mut input).map_err(|error| ("the watcher's request could not be read".to_owned(), error));
+    let copied = request.and_then(|(header, mut request)| {
+        if let Some(copy) = agents::find(agent).and_then(|agent| agent.copy.as_ref()) {
+            let folder = look::private_copy(&account.home, copy);
+            request.env.push(folder.map_err(|error| (format!("the private copy of the folder of {agent} could not be made"), error))?);
+        }
+        Ok((header, request))
+    });
+    become_it(copied.and_then(prepare))
+}
+
+fn become_it(request: Result<Request, (String, io::Error)>) -> (u8, String) {
+    match request {
         // Here and not earlier: the unit is there now, so a stop that this does not see yet
         // ends it (`recagent::stop`).
         // SAFETY: getuid has no preconditions and cannot fail.
-        Ok(request) => match power::refusal(unsafe { libc::getuid() }) {
+        Ok(request) => match power::refusal(unsafe { libc::getuid() }, false) {
             Some(why) => (125, why),
             None => become_program(&request.args, &request.env),
         },
@@ -49,8 +85,7 @@ fn start(unit: &str) -> (u8, String) {
     }
 }
 
-fn prepare(unit: &str) -> Result<Request, (String, io::Error)> {
-    let (header, request) = read(unit).map_err(|error| ("the launcher's request could not be read".to_owned(), error))?;
+fn prepare((header, request): (Header, Request)) -> Result<Request, (String, io::Error)> {
     if let Some(stream) = header.terminals.iter().position(|&terminal| terminal) {
         take_terminal(stream as c_int).map_err(|error| ("the new terminal could not be taken".to_owned(), error))?;
     }
@@ -65,8 +100,8 @@ fn prepare(unit: &str) -> Result<Request, (String, io::Error)> {
     Ok(request)
 }
 
-fn read(unit: &str) -> io::Result<(Header, Request)> {
-    let mut pipe = File::open(format!("{HANDOVER}/{unit}"))?;
+/// Not one byte more than the request.
+fn read(pipe: &mut File) -> io::Result<(Header, Request)> {
     let mut bytes = [0; HEADER];
     pipe.read_exact(&mut bytes)?;
     let header = Header::parse(&bytes).ok_or(io::ErrorKind::InvalidData)?;
@@ -117,7 +152,7 @@ fn default_signals() {
 }
 
 /// Writes the exit status as a shell counts it: the program's own, or 128 and its signal.
-fn ended(unit: &str) -> io::Result<()> {
+fn ended(file: &str) -> io::Result<()> {
     let said = |name: &str| std::env::var(name).unwrap_or_default();
     let (code, status) = (said("EXIT_CODE"), said("EXIT_STATUS"));
     let number: Option<u8> = match code.as_str() {
@@ -126,8 +161,7 @@ fn ended(unit: &str) -> io::Result<()> {
         _ => None,
     };
     let number = number.ok_or_else(|| io::Error::other(format!("systemd says {code:?} {status:?}")))?;
-    let path = format!("{HANDOVER}/{unit}.end");
-    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(number.to_string().as_bytes())
+    OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file)?.write_all(number.to_string().as_bytes())
 }
 
 /// systemd names signals without SIG, and the real-time ones from RTMIN on.

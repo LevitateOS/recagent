@@ -1,0 +1,40 @@
+# Starts people's AIs when something happens, as their rules say (`recagent rules`,
+# docs/ai-accounts.md, section 14). recagent-watch.path starts it when there is a
+# rule and recagent-rules.socket when somebody asks. An AI it starts, `recmcp
+# events` and each message are units of their own, which end with this one.
+[Unit]
+Description=Watcher of the rules that start people's AIs
+Requires=recagent-rules.socket
+After=recagent-rules.socket
+# No start is refused for good: what `Restart=` does not wait for, this does.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/libexec/recagent/recagent-launcher --watch
+Restart=on-failure
+RestartSec=10s
+SyslogIdentifier=recagent-watch
+
+# It opens no file of a person's: what it starts does.
+NoNewPrivileges=yes
+# Its files' groups.
+CapabilityBoundingSet=CAP_CHOWN
+ProtectSystem=strict
+ReadWritePaths=/run/recagent /var/lib/recagent
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

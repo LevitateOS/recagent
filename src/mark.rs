@@ -1,6 +1,8 @@
 //! What the check, the client and the launcher ask about a mark and an account.
 
 use std::ffi::{CStr, CString, OsStr};
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// The group whose members may use sudo.
 pub const ADMIN_GROUP: &CStr = c"wheel";
@@ -11,11 +13,14 @@ pub const ADMIN_GROUP: &CStr = c"wheel";
 pub const MARK_GROUP: &CStr = c"agentmark";
 /// The slice of every mark, from the root of the cgroup tree.
 pub const SLICE: &str = "/agent.slice/";
-/// The folder of the marks' control groups.
-pub const MARKS: &str = "/sys/fs/cgroup/agent.slice";
+/// Where the AIs that may only look run (`crate::look`): outside every mark.
+pub const LOOK_SLICE: &str = "agentlook.slice";
 /// Yama's limit on attaching to a process. Below 1 any program of the person may attach to
 /// the agent and use its root (hole 9).
 const PTRACE_SCOPE: &str = "/proc/sys/kernel/yama/ptrace_scope";
+
+/// The C library keeps one answer at a time about accounts and groups.
+static DATABASE: Mutex<()> = Mutex::new(());
 
 /// Whether [`PTRACE_SCOPE`] holds a number of at least 1.
 pub fn ptrace_is_limited() -> bool {
@@ -28,8 +33,9 @@ pub fn ptrace_is_limited() -> bool {
 
 /// The gid of the group `name`.
 pub fn group_id(name: &CStr) -> Option<libc::gid_t> {
+    let _one = DATABASE.lock();
     // SAFETY: the name is a C string; the result is null or a group entry that stays valid
-    // until the next call of this kind, and its gid is copied out at once.
+    // until the next call of this kind, which the lock holds off, and its gid is copied out.
     unsafe {
         let group = libc::getgrnam(name.as_ptr());
         (!group.is_null()).then(|| (*group).gr_gid)
@@ -57,8 +63,23 @@ pub fn mark_owner(cgroups: &str) -> Option<u32> {
 
 /// The uid in the name of a mark's unit: `agent-<uid>-<n>.service` and nothing else.
 pub fn unit_owner(unit: &str) -> Option<u32> {
+    owner(unit, "agent-")
+}
+
+/// The same for the unit of any AI, `look-<uid>-<n>.service` too, which has no mark.
+pub fn ai_owner(unit: &str) -> Option<u32> {
+    unit_owner(unit).or_else(|| owner(unit, "look-"))
+}
+
+/// The control group of the unit of an AI.
+pub fn control_group(unit: &str) -> PathBuf {
+    let slice = if unit.starts_with("look-") { LOOK_SLICE } else { "agent.slice" };
+    PathBuf::from("/sys/fs/cgroup").join(slice).join(unit)
+}
+
+fn owner(unit: &str, prefix: &str) -> Option<u32> {
     let (uid, number) = unit
-        .strip_prefix("agent-")?
+        .strip_prefix(prefix)?
         .strip_suffix(".service")?
         .split_once('-')?;
     if !is_number(uid) || !is_number(number) {
@@ -84,30 +105,41 @@ fn is_number(text: &str) -> bool {
 /// Whether the account `uid` is in [`ADMIN_GROUP`] by the group database as it is now, not
 /// by the groups this process was started with.
 pub fn is_admin(uid: u32) -> bool {
-    let Some((name, primary)) = account(uid) else {
+    let Some(account) = account(uid) else {
         return false;
     };
     let Some(admin) = group_id(ADMIN_GROUP) else {
         return false;
     };
-    groups_of(&name, primary).is_some_and(|groups| groups.contains(&admin))
+    groups_of(&account.name, account.group).is_some_and(|groups| groups.contains(&admin))
 }
 
-/// The name and primary group of the account `uid`.
-pub fn account(uid: u32) -> Option<(CString, libc::gid_t)> {
+pub struct Account {
+    pub name: CString,
+    pub group: libc::gid_t,
+    pub home: CString,
+    pub shell: CString,
+}
+
+/// The account `uid`.
+pub fn account(uid: u32) -> Option<Account> {
+    let _one = DATABASE.lock();
     // SAFETY: the result is null or an entry that stays valid until the next call of this
-    // kind; its name, a C string, is copied out at once. The program has one thread.
+    // kind, which the lock holds off; its C strings are copied out before that.
     unsafe {
         let entry = libc::getpwuid(uid);
-        if entry.is_null() || (*entry).pw_name.is_null() {
+        if entry.is_null() || [(*entry).pw_name, (*entry).pw_dir, (*entry).pw_shell].iter().any(|text| text.is_null()) {
             return None;
         }
-        Some((CStr::from_ptr((*entry).pw_name).to_owned(), (*entry).pw_gid))
+        let copy = |text| CStr::from_ptr(text).to_owned();
+        let entry = &*entry;
+        Some(Account { name: copy(entry.pw_name), group: entry.pw_gid, home: copy(entry.pw_dir), shell: copy(entry.pw_shell) })
     }
 }
 
 /// The uid of the account `name`.
 pub fn account_id(name: &CStr) -> Option<u32> {
+    let _one = DATABASE.lock();
     // SAFETY: as in `account`; the uid is copied out at once.
     unsafe {
         let entry = libc::getpwnam(name.as_ptr());
@@ -117,11 +149,30 @@ pub fn account_id(name: &CStr) -> Option<u32> {
 
 /// How people know the account `uid`.
 pub fn account_name(uid: u32) -> String {
-    account(uid).map_or_else(|| uid.to_string(), |(name, _)| name.to_string_lossy().into_owned())
+    account(uid).map_or_else(|| uid.to_string(), |account| account.name.to_string_lossy().into_owned())
+}
+
+/// `purpose`, and the command for it about the account `uid`, for who reads it: that person, or
+/// with `other` root acting for somebody else. `command` is as an administrator types it about
+/// their own account.
+pub fn next_step(purpose: &str, command: &str, uid: u32, other: bool) -> String {
+    let sudo = command.starts_with("sudo ");
+    if !other && (!sudo || is_admin(uid)) {
+        return format!("{purpose}: {command}");
+    }
+    let mut named = if sudo { command.to_owned() } else { format!("sudo {command}") };
+    if command.starts_with("sudo recmcp ") {
+        named += &format!(" --account {}", account_name(uid));
+    } else if !command.starts_with("sudo journalctl ") {
+        named += &format!(" --user {}", account_name(uid));
+    }
+    let who = if other { "" } else { ", an administrator runs" };
+    format!("{purpose}{who}: {named}")
 }
 
 /// Every group of the account `name`, whose primary group is `primary`.
 fn groups_of(name: &CStr, primary: libc::gid_t) -> Option<Vec<libc::gid_t>> {
+    let _one = DATABASE.lock();
     let mut count: libc::c_int = 64;
     // A second round with the size the first one asked for.
     for _ in 0..2 {

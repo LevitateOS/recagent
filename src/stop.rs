@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::list::plain;
-use crate::mark::{account_name, mark_owner, unit_owner, MARKS};
+use crate::mark::{ai_owner, control_group, mark_owner, LOOK_SLICE};
 use crate::systemd::systemctl;
 use crate::{ledger, power, record, wire};
 
@@ -28,7 +28,7 @@ const SUDO_RECORDS: &str = "/run/sudo-rs/ts";
 
 /// Answers one connection to [`wire::STOP_SOCKET`].
 pub fn serve(client: &UnixStream) {
-    let answer = whose(client).map(|(uid, by_root)| stop(uid, by_root));
+    let answer = whose(client).map(|(uid, other)| stop(uid, other));
     let (kind, text) = match answer {
         Ok((true, text)) => (wire::STOPPED, text),
         Ok((false, text)) => (wire::REFUSED, text),
@@ -40,7 +40,7 @@ pub fn serve(client: &UnixStream) {
     let _ = wire::send(client, &wire::frame(kind, text.as_bytes()), &[]);
 }
 
-/// The account whose AI stops, and whether root asks it.
+/// The account whose AI stops, and whether root asks it for somebody else.
 fn whose(client: &UnixStream) -> io::Result<(u32, bool)> {
     client.set_nonblocking(false)?;
     let peer = wire::peer(client)?;
@@ -50,12 +50,16 @@ fn whose(client: &UnixStream) -> io::Result<(u32, bool)> {
     client.set_read_timeout(Some(PATIENCE))?;
     let mut line = String::new();
     BufReader::new(client.take(16)).read_line(&mut line)?;
-    let uid = line.trim_end().parse().map_err(io::Error::other)?;
-    Ok((uid, true))
+    // Root says `own` when it is its caller's: an administrator who used sudo.
+    let (uid, own) = match line.trim_end().strip_suffix(" own") {
+        Some(uid) => (uid, true),
+        None => (line.trim_end(), false),
+    };
+    Ok((uid.parse().map_err(io::Error::other)?, !own))
 }
 
 /// Whether all of it is stopped, and what to tell the person.
-fn stop(uid: u32, by_root: bool) -> (bool, String) {
+fn stop(uid: u32, other: bool) -> (bool, String) {
     let mut wrong = Vec::new();
     if let Err(error) = power::turn_off(uid) {
         wrong.push(format!("that it is off could not be written to /var/lib/recagent ({error}), so it can be started again"));
@@ -78,12 +82,7 @@ fn stop(uid: u32, by_root: bool) -> (bool, String) {
         _ => {}
     }
 
-    let (whose, resume) = if by_root {
-        let name = account_name(uid);
-        (format!("{name}'s AI"), format!("sudo recagent resume --user {name}"))
-    } else {
-        ("Your AI".to_owned(), "sudo recagent resume (it asks for your password)".to_owned())
-    };
+    let whose = power::whose_ai(uid, other);
     let mut text = if wrong.is_empty() && left.left.is_empty() { format!("{whose} is stopped.") } else { format!("{whose} is not stopped completely.") };
     if marks.is_empty() && left.units.is_empty() {
         text += " Nothing of it was running.";
@@ -101,30 +100,30 @@ fn stop(uid: u32, by_root: bool) -> (bool, String) {
     if !left.again.is_empty() {
         text += &format!("\nTo keep them off: sudo systemctl disable {}", left.again.join(" "));
     }
-    text += &format!("\nTo turn it on again: {resume}");
+    text += &format!("\n{}", power::turn_on_again(uid, other));
     (wrong.is_empty() && left.left.is_empty(), text)
 }
 
-/// Ends the marks of `uid`, and says which there were.
+/// Ends the marks of `uid` and its AIs that may only look, and says which there were.
 fn kill_marks(uid: u32, wrong: &mut Vec<String>) -> Vec<String> {
     let own = || -> Vec<String> {
-        let folders = fs::read_dir(MARKS).into_iter().flatten().flatten();
-        let units = folders.filter_map(|folder| folder.file_name().into_string().ok());
-        units.filter(|unit| unit_owner(unit) == Some(uid)).collect()
+        let folders = ["agent.slice", LOOK_SLICE].map(|slice| fs::read_dir(Path::new("/sys/fs/cgroup").join(slice)));
+        let units = folders.into_iter().flatten().flatten().flatten().filter_map(|folder| folder.file_name().into_string().ok());
+        units.filter(|unit| ai_owner(unit) == Some(uid)).collect()
     };
-    let all = format!("agent-{uid}-*.service");
+    let all = ["agent", "look"].map(|kind| format!("{kind}-{uid}-*.service"));
     let units = own();
     let mut killed = true;
     for unit in &units {
         // The kernel ends all of it at once, also what forks at that moment.
-        if let Err(error) = fs::write(format!("{MARKS}/{unit}/cgroup.kill"), "1") {
+        if let Err(error) = fs::write(control_group(unit).join("cgroup.kill"), "1") {
             killed &= error.kind() == io::ErrorKind::NotFound;
         }
     }
     if !killed {
-        let _ = systemctl(&["kill", "--signal=KILL", "--", &all], ENDING);
+        let _ = systemctl(&["kill", "--signal=KILL", "--", &all[0], &all[1]], ENDING);
     }
-    let _ = systemctl(&["stop", "--", &all], ENDING);
+    let _ = systemctl(&["stop", "--", &all[0], &all[1]], ENDING);
 
     let alive: Vec<String> = own().into_iter().filter(|unit| units.contains(unit) && !is_empty(unit)).collect();
     if !alive.is_empty() {
@@ -180,7 +179,7 @@ fn sessions_of_marks(uid: u32) -> BTreeSet<PathBuf> {
 
 /// Whether no process is left in the mark, or the mark itself.
 fn is_empty(unit: &str) -> bool {
-    match fs::read_to_string(format!("{MARKS}/{unit}/cgroup.events")) {
+    match fs::read_to_string(control_group(unit).join("cgroup.events")) {
         Ok(events) => events.lines().any(|line| line == "populated 0"),
         // Removed while it was open.
         Err(error) => error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENODEV),
