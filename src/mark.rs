@@ -11,6 +11,8 @@ pub const ADMIN_GROUP: &CStr = c"wheel";
 pub const MARK_GROUP: &CStr = c"agentmark";
 /// The slice of every mark, from the root of the cgroup tree.
 pub const SLICE: &str = "/agent.slice/";
+/// The folder of the marks' control groups.
+pub const MARKS: &str = "/sys/fs/cgroup/agent.slice";
 /// Yama's limit on attaching to a process. Below 1 any program of the person may attach to
 /// the agent and use its root (hole 9).
 const PTRACE_SCOPE: &str = "/proc/sys/kernel/yama/ptrace_scope";
@@ -50,14 +52,26 @@ pub fn mark_owner(cgroups: &str) -> Option<u32> {
     let (path, None) = (paths.next()?, paths.next()) else {
         return None;
     };
-    let name = path
-        .strip_prefix("/agent.slice/agent-")?
-        .strip_suffix(".service")?;
-    let (uid, number) = name.split_once('-')?;
+    unit_owner(path.strip_prefix(SLICE)?)
+}
+
+/// The uid in the name of a mark's unit: `agent-<uid>-<n>.service` and nothing else.
+pub fn unit_owner(unit: &str) -> Option<u32> {
+    let (uid, number) = unit
+        .strip_prefix("agent-")?
+        .strip_suffix(".service")?
+        .split_once('-')?;
     if !is_number(uid) || !is_number(number) {
         return None;
     }
     uid.parse().ok().filter(|&uid| uid != 0)
+}
+
+/// Whether this process runs in a mark of its own account.
+pub fn in_own_mark() -> bool {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|cgroups| mark_owner(&cgroups) == Some(uid))
 }
 
 /// Decimal digits only: no sign and no leading zero.
@@ -90,6 +104,20 @@ pub fn account(uid: u32) -> Option<(CString, libc::gid_t)> {
         }
         Some((CStr::from_ptr((*entry).pw_name).to_owned(), (*entry).pw_gid))
     }
+}
+
+/// The uid of the account `name`.
+pub fn account_id(name: &CStr) -> Option<u32> {
+    // SAFETY: as in `account`; the uid is copied out at once.
+    unsafe {
+        let entry = libc::getpwnam(name.as_ptr());
+        (!entry.is_null()).then(|| (*entry).pw_uid)
+    }
+}
+
+/// How people know the account `uid`.
+pub fn account_name(uid: u32) -> String {
+    account(uid).map_or_else(|| uid.to_string(), |(name, _)| name.to_string_lossy().into_owned())
 }
 
 /// Every group of the account `name`, whose primary group is `primary`.

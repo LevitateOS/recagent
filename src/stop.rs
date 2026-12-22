@@ -1,0 +1,188 @@
+//! `recagent stop`, the part of it that is root: ends everything an account's AI runs, and
+//! keeps it off until `sudo recagent resume`. Taking power away is safe, so it asks nothing of
+//! the one who connects, who may sit in a sandbox or in a mark, and every step goes on when one
+//! before it fails.
+//!
+//! No mark that is being started gets by: its first program looks whether the AI is off when
+//! its unit is there. Either it reads that it is, or it looked before this wrote it, and then
+//! its unit is among those this ends.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::list::plain;
+use crate::mark::{account_name, mark_owner, unit_owner, MARKS};
+use crate::systemd::systemctl;
+use crate::{ledger, power, record, wire};
+
+/// How long a client may take to say its line and to take the answer.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// Killed units need no time but systemd's own.
+const ENDING: Duration = Duration::from_secs(15);
+/// Where sudo-rs remembers who gave a password.
+const SUDO_RECORDS: &str = "/run/sudo-rs/ts";
+
+/// Answers one connection to [`wire::STOP_SOCKET`].
+pub fn serve(client: &UnixStream) {
+    let answer = whose(client).map(|(uid, by_root)| stop(uid, by_root));
+    let (kind, text) = match answer {
+        Ok((true, text)) => (wire::STOPPED, text),
+        Ok((false, text)) => (wire::REFUSED, text),
+        Err(error) => (wire::REFUSED, format!("Nothing was stopped: the request could not be read ({error}).")),
+    };
+    eprintln!("{text}");
+    // A client that is gone, ended with its mark perhaps, needs no answer.
+    let _ = client.set_write_timeout(Some(PATIENCE));
+    let _ = wire::send(client, &wire::frame(kind, text.as_bytes()), &[]);
+}
+
+/// The account whose AI stops, and whether root asks it.
+fn whose(client: &UnixStream) -> io::Result<(u32, bool)> {
+    client.set_nonblocking(false)?;
+    let peer = wire::peer(client)?;
+    if peer.uid != 0 {
+        return Ok((peer.uid, false));
+    }
+    client.set_read_timeout(Some(PATIENCE))?;
+    let mut line = String::new();
+    BufReader::new(client.take(16)).read_line(&mut line)?;
+    let uid = line.trim_end().parse().map_err(io::Error::other)?;
+    Ok((uid, true))
+}
+
+/// Whether all of it is stopped, and what to tell the person.
+fn stop(uid: u32, by_root: bool) -> (bool, String) {
+    let mut wrong = Vec::new();
+    if let Err(error) = power::turn_off(uid) {
+        wrong.push(format!("that it is off could not be written to /var/lib/recagent ({error}), so it can be started again"));
+    }
+    // Looked up while the marks are there: a parent that is gone names nobody.
+    let sessions = sessions_of_marks(uid);
+    let mut marks = kill_marks(uid, &mut wrong);
+    for session in sessions {
+        match fs::write(session.join("cgroup.kill"), "1") {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => wrong.push(format!("{} did not end ({error})", session.display())),
+            _ => marks.extend(session.file_name().map(|name| name.to_string_lossy().into_owned())),
+        }
+    }
+    let left = ledger::stop(uid);
+    wrong.extend(left.errors);
+    match fs::remove_file(format!("{SUDO_RECORDS}/{uid}")) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            wrong.push(format!("sudo still remembers the last password ({error}). To end that: sudo -k"));
+        }
+        _ => {}
+    }
+
+    let (whose, resume) = if by_root {
+        let name = account_name(uid);
+        (format!("{name}'s AI"), format!("sudo recagent resume --user {name}"))
+    } else {
+        ("Your AI".to_owned(), "sudo recagent resume (it asks for your password)".to_owned())
+    };
+    let mut text = if wrong.is_empty() && left.left.is_empty() { format!("{whose} is stopped.") } else { format!("{whose} is not stopped completely.") };
+    if marks.is_empty() && left.units.is_empty() {
+        text += " Nothing of it was running.";
+    }
+    let mut say = |what: &str, names: &[String]| {
+        if !names.is_empty() {
+            text += &format!("\n{what}: {}", names.join(", "));
+        }
+    };
+    say("Ended", &marks);
+    say("Stopped, started by it with sudo", &left.units);
+    say("Still running", &left.left);
+    say("Not done", &wrong);
+    say("These start again with the computer", &left.again);
+    if !left.again.is_empty() {
+        text += &format!("\nTo keep them off: sudo systemctl disable {}", left.again.join(" "));
+    }
+    text += &format!("\nTo turn it on again: {resume}");
+    (wrong.is_empty() && left.left.is_empty(), text)
+}
+
+/// Ends the marks of `uid`, and says which there were.
+fn kill_marks(uid: u32, wrong: &mut Vec<String>) -> Vec<String> {
+    let own = || -> Vec<String> {
+        let folders = fs::read_dir(MARKS).into_iter().flatten().flatten();
+        let units = folders.filter_map(|folder| folder.file_name().into_string().ok());
+        units.filter(|unit| unit_owner(unit) == Some(uid)).collect()
+    };
+    let all = format!("agent-{uid}-*.service");
+    let units = own();
+    let mut killed = true;
+    for unit in &units {
+        // The kernel ends all of it at once, also what forks at that moment.
+        if let Err(error) = fs::write(format!("{MARKS}/{unit}/cgroup.kill"), "1") {
+            killed &= error.kind() == io::ErrorKind::NotFound;
+        }
+    }
+    if !killed {
+        let _ = systemctl(&["kill", "--signal=KILL", "--", &all], ENDING);
+    }
+    let _ = systemctl(&["stop", "--", &all], ENDING);
+
+    let alive: Vec<String> = own().into_iter().filter(|unit| units.contains(unit) && !is_empty(unit)).collect();
+    if !alive.is_empty() {
+        wrong.push(format!("these did not end: {}", alive.join(", ")));
+    }
+    let starts = record::boot().and_then(|boot| Ok((boot, record::starts()?)));
+    units
+        .into_iter()
+        .map(|unit| match &starts {
+            Ok((boot, starts)) => match starts.iter().rfind(|start| start.unit == unit && start.boot == *boot) {
+                Some(start) => format!("{} ({unit})", plain(&start.program)),
+                None => unit,
+            },
+            Err(_) => unit,
+        })
+        .collect()
+}
+
+/// The control groups of the login sessions that were opened from inside a mark of `uid`, as
+/// `sudo su -` does: su's session step moves it out of the mark.
+fn sessions_of_marks(uid: u32) -> BTreeSet<PathBuf> {
+    let mut processes: HashMap<i32, (i32, String)> = HashMap::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else { continue };
+        let read = |name: &str| fs::read(entry.path().join(name)).map(|text| String::from_utf8_lossy(&text).into_owned());
+        let (Ok(stat), Ok(cgroup)) = (read("stat"), read("cgroup")) else { continue };
+        // The parent is the second field after the name, which ends with the last bracket.
+        let parent = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse().ok());
+        if let Some(parent) = parent {
+            processes.insert(pid, (parent, cgroup));
+        }
+    }
+    let from_mark = |mut pid: i32| {
+        // As many steps as there are processes, should they change into a circle meanwhile.
+        for _ in 0..processes.len() {
+            let Some((parent, cgroup)) = processes.get(&pid) else { return false };
+            if mark_owner(cgroup) == Some(uid) {
+                return true;
+            }
+            pid = *parent;
+        }
+        false
+    };
+    processes
+        .iter()
+        .filter_map(|(pid, (_, cgroup))| {
+            let path = cgroup.lines().find_map(|line| line.strip_prefix("0::/"))?;
+            let name = path.rsplit('/').next()?;
+            (name.starts_with("session-") && name.ends_with(".scope") && from_mark(*pid)).then(|| Path::new("/sys/fs/cgroup").join(path))
+        })
+        .collect()
+}
+
+/// Whether no process is left in the mark, or the mark itself.
+fn is_empty(unit: &str) -> bool {
+    match fs::read_to_string(format!("{MARKS}/{unit}/cgroup.events")) {
+        Ok(events) => events.lines().any(|line| line == "populated 0"),
+        // Removed while it was open.
+        Err(error) => error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENODEV),
+    }
+}

@@ -1,12 +1,12 @@
 //! recagent-launcher: starts a program of the person in a mark (docs/ai-accounts.md, sections
 //! 3 and 11). systemd runs it as root, once for each connection to recagent.socket, with the
-//! connection as standard input and the name of its own unit as the one argument.
+//! connection as standard input and the name of its own unit as the one argument. For each
+//! connection to recagent-stop.socket the argument is `--stop` (`recagent::stop`).
 //!
 //! Everything it decides on comes from the kernel, not from the request. The request goes to
 //! the starter unread, but for the program's name and the number of arguments in the record.
 //! Every error is a no.
 
-use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -16,14 +16,13 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use recagent::mark::{account, group_id, is_admin, ptrace_is_limited, same_namespace, ADMIN_GROUP, MARK_GROUP, SLICE};
-use recagent::wire::{self, checked, Header, Request, HANDOVER, HEADER};
+use recagent::mark::{account_name, group_id, is_admin, ptrace_is_limited, same_namespace, MARK_GROUP, SLICE};
+use recagent::wire::{self, checked, peer, Header, Request, HANDOVER, HEADER};
+use recagent::{ledger, power, record, stop};
 
 const START: &str = "/usr/libexec/recagent/recagent-start";
 /// The number of the last mark of this boot.
 const COUNTER: &str = "/run/recagent/number";
-/// One line of JSON before each start and one after its end.
-const RECORDS: &str = "/var/lib/recagent/marks";
 /// How long a client may take to send its request, and to take an answer.
 const PATIENCE: Duration = Duration::from_secs(5);
 /// What keeps the scheme whole (hole 14), each beside the release's copy.
@@ -58,6 +57,10 @@ fn main() -> ExitCode {
     }
     // SAFETY: descriptor 0 is open (Rust's start-up sees to that) and nothing else here uses it.
     let client = UnixStream::from(unsafe { OwnedFd::from_raw_fd(0) });
+    if own_unit == "--stop" {
+        stop::serve(&client);
+        return ExitCode::SUCCESS;
+    }
     let served = because(prepare(&client), "The launcher could not use the connection")
         .and_then(|()| serve(&client, &own_unit));
     let (kind, body) = match served {
@@ -80,6 +83,10 @@ fn prepare(client: &UnixStream) -> io::Result<()> {
 /// Starts what the client asks for, and returns its exit status when it has ended.
 fn serve(client: &UnixStream, own_unit: &str) -> Answer<u8> {
     let caller = check_caller(client)?;
+    // The starter looks again, when its unit is there: a stop meanwhile ends that one.
+    if let Some(why) = power::refusal(caller.uid) {
+        return no(why);
+    }
     let (header, request, message, streams) = receive(client)?;
     let Some(mark_group) = group_id(MARK_GROUP) else {
         return no("The group agentmark does not exist. An administrator can make it with: sudo systemd-sysusers");
@@ -88,19 +95,17 @@ fn serve(client: &UnixStream, own_unit: &str) -> Answer<u8> {
     let number = because(next_number(), "The launcher could not number the mark")?;
     let unit = format!("agent-{}-{number}.service", caller.uid);
     let changed: Vec<&str> = SHIPPED.iter().filter(|(live, copy)| !same_file(live, copy)).map(|(live, _)| *live).collect();
-    let program = request.args.first().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let program = request.args.first().map(|name| beginning(&name.to_string_lossy(), 256)).unwrap_or_default();
     let arguments = request.args.len() - 1;
     let record = Start {
         time: now(),
-        boot: because(fs::read_to_string("/proc/sys/kernel/random/boot_id"), "The launcher could not read the boot id")?
-            .trim()
-            .to_owned(),
+        boot: because(record::boot(), "The launcher could not read the boot id")?,
         uid: caller.uid,
         n: number,
         unit: &unit,
         program: &program,
         arguments,
-        folder: request.folder.to_string_lossy().into_owned(),
+        folder: beginning(&request.folder.to_string_lossy(), 1024),
         changed: &changed,
         caller_pid: caller.pid,
         caller_exe: &caller.exe,
@@ -152,7 +157,7 @@ fn serve(client: &UnixStream, own_unit: &str) -> Answer<u8> {
 
     // The last thing before the start, so that a line without an end is a start.
     let failed = "The start could not be written to /var/lib/recagent/marks, so nothing was started. An administrator can make room, or make the folder again with `sudo systemd-tmpfiles --create recagent.conf`";
-    because(write_record(&record), failed)?;
+    because(record::write(&record), failed)?;
     eprintln!(
         "{unit}: uid {} starts {program:?} with {arguments} arguments, asked by pid {} {:?} in {:?}",
         caller.uid, caller.pid, caller.exe, caller.cgroup
@@ -165,11 +170,18 @@ fn serve(client: &UnixStream, own_unit: &str) -> Answer<u8> {
     let status = handover.status();
     let started = handover.was_read(&pipe);
     let end = End { time: now(), boot: &record.boot, uid: caller.uid, n: number, unit: &unit, status };
-    if let Err(error) = write_record(&end) {
-        eprintln!("{unit}: its end could not be written to {RECORDS}: {error}");
+    if let Err(error) = record::write(&end) {
+        eprintln!("{unit}: its end could not be written to {}: {error}", record::RECORDS);
     }
     eprintln!("{unit}: ended, status {status:?}");
+    if let Err(error) = ledger::ended(caller.uid) {
+        eprintln!("{unit}: what its last sudo left behind could not be written down: {error}");
+    }
     because(result, "The program could not be started")?;
+    // `recagent stop` ends a program so, and the person at its terminal wants to know.
+    if status == Some(128 + libc::SIGKILL as u8) && power::is_on(caller.uid).is_ok_and(|on| !on) {
+        return no(power::refusal(caller.uid).unwrap_or_default());
+    }
     match status {
         Some(status) if started => Ok(status),
         _ if started => no(format!("The program ran, but how it ended is not known. `sudo journalctl -u {unit}` has more.")),
@@ -277,7 +289,7 @@ fn check_caller(client: &UnixStream) -> Answer<Caller> {
     let exe = because(fs::read_link(format!("/proc/{pid}/exe")), unsure)?.to_string_lossy().into_owned();
 
     if !is_admin(peer.uid) {
-        let name = account(peer.uid).map_or("YOUR-NAME".into(), |(name, _)| name.to_string_lossy().into_owned());
+        let name = account_name(peer.uid);
         return no(format!("Your account is no administrator, so its AI gets no mark. Start the program directly, or have an administrator run: sudo usermod -aG wheel {name}"));
     }
     if !ptrace_is_limited() {
@@ -301,17 +313,6 @@ fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
 
 fn capabilities(text: &str) -> Option<u64> {
     u64::from_str_radix(text, 16).ok()
-}
-
-/// The account and pid of the process that connected, as the kernel noted them then.
-fn peer(client: &UnixStream) -> io::Result<libc::ucred> {
-    let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `peer` has room for the `size` bytes the kernel may write.
-    checked(unsafe {
-        libc::getsockopt(client.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut peer).cast(), &mut size)
-    })?;
-    Ok(peer)
 }
 
 /// A descriptor of the process that connected. The kernel refuses when it is gone.
@@ -496,21 +497,9 @@ struct End<'a> {
     status: Option<u8>,
 }
 
-/// Adds a line to the record, on the disk when this returns.
-fn write_record(record: &impl serde::Serialize) -> io::Result<()> {
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
-    let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(RECORDS)?;
-    let admins: &CStr = ADMIN_GROUP;
-    fchown(&file, Some(0), group_id(admins))?;
-    file.set_permissions(fs::Permissions::from_mode(0o640))?;
-    file.write_all(&line)?;
-    file.sync_all()?;
-    // A new file's name is on the disk once its folder is.
-    match PathBuf::from(RECORDS).parent() {
-        Some(folder) => File::open(folder)?.sync_all(),
-        None => Ok(()),
-    }
+/// The first `most` letters: the record has room for many starts, and people choose names.
+fn beginning(text: &str, most: usize) -> String {
+    text.chars().take(most).collect()
 }
 
 fn now() -> u64 {

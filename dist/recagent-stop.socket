@@ -1,0 +1,22 @@
+# Installed and enabled in the base of every LevitateOS and EmberOS system.
+# `recagent stop` connects here, which is the whole request: end the AI of the
+# account that connects, and keep it off (docs/ai-accounts.md, section 5). Every
+# program may, in a sandbox and in an AI too.
+#
+# A socket of its own: an account whose AI holds all its connections to
+# recagent.socket must still be able to stop it. Here a connection that is held
+# is a stop.
+[Unit]
+Description=Stop switch of people's AIs
+
+[Socket]
+ListenStream=/run/recagent/stop.sock
+SocketMode=0666
+DirectoryMode=0755
+Accept=yes
+MaxConnections=256
+MaxConnectionsPerSource=8
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target

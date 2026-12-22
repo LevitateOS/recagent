@@ -1,6 +1,6 @@
 //! recagent: the command of the person. `recagent run PROGRAM` asks the launcher to start the
 //! program in a mark, and until it ends stands between the person's terminal and the one the
-//! program got.
+//! program got. `list`, `stop`, `resume` and `notice` are for seeing and stopping what runs.
 
 use std::ffi::{c_char, c_int, CStr, CString, OsString};
 use std::fs::{File, OpenOptions};
@@ -11,21 +11,34 @@ use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 use recagent::exec::become_program;
-use recagent::mark::mark_owner;
+use recagent::mark::{account_id, account_name, in_own_mark};
 use recagent::wire::{self, checked, is_terminal, Request};
+use recagent::{list, notice, power};
 
 const HELP: &str = "\
 Usage: recagent run PROGRAM [ARGUMENT...]
+       recagent list [--all] [--json]
+       recagent stop
+       sudo recagent resume
 
-Starts PROGRAM as your AI: sudo inside it asks for no password. It runs as you, in this
-folder and with this environment, on a terminal of its own. It and everything it started
-end when it ends, or when this command does. Only an administrator's AI can be started so.
+run     Starts PROGRAM as your AI: sudo inside it asks for no password. It runs as you, in
+        this folder and with this environment, on a terminal of its own. It and everything it
+        started end when it ends, or when this command does. Only an administrator's AI can be
+        started so.
+list    Your AIs that run now. --all: everybody's.
+stop    Ends all of them at once, and the services and timers they started with sudo. None can
+        be started until you turn it on again. It asks for no password.
+resume  Turns it on again.
+
+An administrator can do both for somebody else: sudo recagent stop --user NAME, and
+sudo recagent resume --user NAME. `recagent notice` shows what was started since it last did;
+it runs when you log in.
 
 Every start is written to /var/lib/recagent/marks.
 
-The exit status is the program's own, or 128 and the number of the signal that ended it.
-125 means that recagent did not start it, 126 that it cannot be run, 127 that there is no
-such program.
+The exit status of `run` is the program's own, or 128 and the number of the signal that ended
+it. 125 means that recagent did not start it, 126 that it cannot be run, 127 that there is no
+such program. The other commands end with 0 when they did all of it, else with 1.
 
   -h, --help     this text
   -V, --version  the version
@@ -49,6 +62,7 @@ fn main() -> ExitCode {
                 _ => fail("name the program to start, as in: recagent run claude"),
             };
         }
+        Some(command @ ("list" | "stop" | "resume" | "notice")) => return look_after(command, &args[1..]),
         _ => return fail("the command is `recagent run PROGRAM`. `recagent --help` says more."),
     };
     if said.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
@@ -59,6 +73,80 @@ fn fail(why: &str) -> ExitCode {
     ExitCode::from(NOT_STARTED)
 }
 
+// ---------------------------------------------------------------- seeing and stopping
+
+/// The commands but `run`.
+fn look_after(command: &str, args: &[OsString]) -> ExitCode {
+    let args: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap_or("?")).collect();
+    // SAFETY: neither has preconditions or can fail.
+    let (uid, root) = unsafe { (libc::getuid(), libc::geteuid() == 0) };
+    let done = match (command, &args[..]) {
+        ("list", options) if options.iter().all(|option| matches!(*option, "--all" | "--json")) => {
+            list::list(uid, options.contains(&"--all"), options.contains(&"--json"))
+                .map_err(|error| format!("systemd did not say what runs ({error})."))
+        }
+        ("notice", []) => return seen(notice::notice(uid, false)),
+        ("notice", ["--desktop"]) => return seen(notice::notice(uid, true)),
+        ("stop", []) if !root => stop(None),
+        ("stop", ["--user", name]) if !root => Err(format!("another account's AI needs an administrator: sudo recagent stop --user {name}")),
+        ("resume", [] | ["--user", _]) if !root => Err(format!("this needs your password: {}", ["sudo recagent resume"].iter().chain(&args).copied().collect::<Vec<_>>().join(" "))),
+        ("stop", [] | ["--user", _]) => whose(args.get(1).copied()).and_then(|uid| stop(Some(uid))),
+        ("resume", [] | ["--user", _]) => whose(args.get(1).copied()).and_then(resume),
+        _ => Err(format!("`recagent {command}` does not know that. `recagent --help` says more.")),
+    };
+    match done {
+        Ok(text) if io::stdout().write_all(text.as_bytes()).is_ok() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(why) => {
+            say(&why);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// A login goes on whatever became of the notice.
+fn seen(result: io::Result<()>) -> ExitCode {
+    if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// For root: the account it names, else the one that called sudo.
+fn whose(name: Option<&str>) -> Result<u32, String> {
+    let uid = match name {
+        Some(name) => CString::new(name).ok().and_then(|name| account_id(&name)).ok_or(format!("there is no account {name}."))?,
+        None => std::env::var("SUDO_UID").ok().and_then(|uid| uid.parse().ok()).unwrap_or(0),
+    };
+    if uid == 0 {
+        return Err("name the account whose AI it is: --user NAME".to_owned());
+    }
+    Ok(uid)
+}
+
+/// Asks for the stop, of the own account or as root of `uid`, and waits for its end.
+fn stop(uid: Option<u32>) -> Result<String, String> {
+    let socket = UnixStream::connect(wire::STOP_SOCKET).map_err(|error| {
+        format!("nothing was stopped: {} does not answer ({error}). An administrator can start it: sudo systemctl start recagent-stop.socket", wire::STOP_SOCKET)
+    })?;
+    if let Some(uid) = uid {
+        writeln!(&socket, "{uid}").map_err(|error| format!("nothing was stopped: the request could not be sent ({error})."))?;
+    }
+    match wire::read_frame(&socket) {
+        Ok((wire::STOPPED, text, _)) => Ok(String::from_utf8_lossy(&text).into_owned() + "\n"),
+        Ok((_, why, _)) => Err(String::from_utf8_lossy(&why).into_owned()),
+        Err(error) => Err(format!("the connection broke ({error}). Run it again: a stop that is done does no harm.")),
+    }
+}
+
+fn resume(uid: u32) -> Result<String, String> {
+    let name = account_name(uid);
+    match power::turn_on(uid) {
+        Ok(true) => Ok(format!("{name}'s AI is on again. Start it with: recagent run PROGRAM\n")),
+        Ok(false) => Ok(format!("{name}'s AI was on already.\n")),
+        Err(error) => Err(format!("{name}'s AI could not be turned on again ({error}).")),
+    }
+}
+
+// ---------------------------------------------------------------- starting
+
 /// One line on standard error, which may be closed.
 fn say(what: &str) {
     let _ = writeln!(io::stderr(), "recagent: {what}");
@@ -67,6 +155,8 @@ fn say(what: &str) {
 fn run(program: &[OsString]) -> ExitCode {
     let args: Vec<CString> = program.iter().filter_map(|arg| CString::new(arg.clone().into_vec()).ok()).collect();
     let env = environment();
+    // The word of a system that lies about it costs nothing: the program then starts as it
+    // would without this command.
     if in_own_mark() {
         let (code, why) = become_program(&args, &env);
         say(&why);
@@ -138,14 +228,6 @@ fn run(program: &[OsString]) -> ExitCode {
             ExitCode::from(NOT_STARTED)
         }
     }
-}
-
-/// Whether this runs in a mark of the same account already. The word of an environment that
-/// lies about it costs nothing: the program then starts as it would without this command.
-fn in_own_mark() -> bool {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|cgroups| mark_owner(&cgroups) == Some(uid))
 }
 
 /// The environment as it is, with entries that Rust leaves out.

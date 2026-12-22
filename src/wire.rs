@@ -12,6 +12,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 pub const SOCKET: &str = "/run/recagent/launcher.sock";
+/// Connecting here is the whole request: stop the AI of the account that connects. Root alone
+/// says whose, a uid and a line end.
+pub const STOP_SOCKET: &str = "/run/recagent/stop.sock";
 /// The requests on their way to their starters, and how each mark ended.
 pub const HANDOVER: &str = "/run/recagent/marks";
 
@@ -30,6 +33,8 @@ pub const REFUSED: u8 = b'R';
 pub const STARTED: u8 = b'S';
 /// It ended: one byte, its exit status.
 pub const ENDED: u8 = b'E';
+/// The account's AI is stopped: sentences for the person. [`REFUSED`] when something of it is not.
+pub const STOPPED: u8 = b'H';
 
 /// The first bytes of a request.
 #[derive(Clone, Copy)]
@@ -194,6 +199,17 @@ pub fn receive(mut stream: &UnixStream, bytes: &mut [u8]) -> io::Result<Vec<Owne
     }
     stream.read_exact(&mut bytes[received..])?;
     Ok(fds)
+}
+
+/// The account and pid of the process that connected, as the kernel noted them then.
+pub fn peer(stream: &UnixStream) -> io::Result<libc::ucred> {
+    let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `peer` has room for the `size` bytes the kernel may write.
+    checked(unsafe {
+        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut peer).cast(), &mut size)
+    })?;
+    Ok(peer)
 }
 
 /// The number the kernel answers with, or its error.

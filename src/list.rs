@@ -1,0 +1,108 @@
+//! `recagent list`: the marks that run now, as systemd has them, with what the record says of
+//! their start.
+
+use std::ffi::CStr;
+use std::io;
+
+use crate::mark::{account_name, unit_owner};
+use crate::systemd::{is_running, property, show};
+use crate::{power, record};
+
+#[derive(serde::Serialize)]
+struct Mark {
+    unit: String,
+    uid: u32,
+    account: String,
+    /// Null when the record cannot be read, which is for administrators, or does not have it.
+    program: Option<String>,
+    /// Seconds since 1970.
+    since: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct Answer {
+    /// Whether the AI of the one who asks may work. Null when that cannot be read.
+    on: Option<bool>,
+    marks: Vec<Mark>,
+}
+
+/// The text for the person, of their own marks or everybody's.
+pub fn list(uid: u32, everybody: bool, json: bool) -> io::Result<String> {
+    let marks = running((!everybody).then_some(uid))?;
+    if json {
+        let answer = Answer { on: power::is_on(uid).ok(), marks };
+        return Ok(serde_json::to_string(&answer)? + "\n");
+    }
+    let mut text = String::new();
+    if let Some(why) = power::refusal(uid) {
+        text += &format!("{why}\n");
+    }
+    if marks.is_empty() {
+        text += if everybody { "Nobody's AI is running.\n" } else { "No AI of yours is running.\n" };
+        return Ok(text);
+    }
+    let mut rows = vec![["SINCE", "ACCOUNT", "PROGRAM", "UNIT"].map(str::to_owned)];
+    rows.extend(marks.into_iter().map(|mark| {
+        let program = mark.program.map_or_else(|| "not known".to_owned(), |program| plain(&program));
+        [mark.since.map_or_else(|| "-".to_owned(), local), mark.account, program, mark.unit]
+    }));
+    let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0);
+    let widths = [width(0), width(1), width(2)];
+    for [since, account, program, unit] in &rows {
+        text += &format!("{since:0$}  {account:1$}  {program:2$}  {unit}\n", widths[0], widths[1], widths[2]);
+    }
+    Ok(text)
+}
+
+fn running(uid: Option<u32>) -> io::Result<Vec<Mark>> {
+    let pattern = uid.map_or_else(|| "agent-*.service".to_owned(), |uid| format!("agent-{uid}-*.service"));
+    let units = show("Id,Slice,ActiveState,ActiveEnterTimestamp", &[pattern])?;
+    // Without the record there is still what systemd says.
+    let boot = record::boot()?;
+    let starts = record::starts().unwrap_or_default();
+    let mut marks: Vec<Mark> = units
+        .iter()
+        .filter(|unit| property(unit, "Slice") == "agent.slice" && is_running(unit))
+        .filter_map(|unit| {
+            let name = property(unit, "Id");
+            let uid = unit_owner(name)?;
+            let start = starts.iter().rfind(|start| start.unit == name && start.boot == boot);
+            let entered = property(unit, "ActiveEnterTimestamp").strip_prefix('@').and_then(|time| time.parse().ok());
+            Some(Mark {
+                unit: name.to_owned(),
+                uid,
+                account: account_name(uid),
+                program: start.map(|start| start.program.clone()),
+                since: entered.or(start.map(|start| start.time)),
+            })
+        })
+        .collect();
+    marks.sort_by_key(|mark| mark.since);
+    Ok(marks)
+}
+
+/// A program's name as text for a terminal: whoever started it chose the name.
+pub fn plain(name: &str) -> String {
+    let mut text: String = name.chars().take(60).map(|letter| if letter.is_control() { '?' } else { letter }).collect();
+    if name.chars().nth(60).is_some() {
+        text += "...";
+    }
+    text
+}
+
+/// A time as the person's clock has it.
+pub fn local(time: u64) -> String {
+    let mut text = [0; 32];
+    let format: &CStr = c"%Y-%m-%d %H:%M";
+    // SAFETY: all-zero is a valid tm, which localtime_r fills in unless it returns null;
+    // strftime writes at most the given number of bytes, and the C string ends in them.
+    unsafe {
+        let mut parts: libc::tm = std::mem::zeroed();
+        // libc warns about the name of its type for musl.
+        let time = time as _;
+        if libc::localtime_r(&time, &mut parts).is_null() || libc::strftime(text.as_mut_ptr(), text.len(), format.as_ptr(), &parts) == 0 {
+            return "-".to_owned();
+        }
+        CStr::from_ptr(text.as_ptr()).to_string_lossy().into_owned()
+    }
+}

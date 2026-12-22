@@ -1,0 +1,34 @@
+# One for each `recagent stop`. It goes on when the one who asked is gone: that
+# may be a program of the AI it ends.
+[Unit]
+Description=Stopping an AI (%i)
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/libexec/recagent/recagent-launcher --stop
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=recagent-stop
+RuntimeMaxSec=3min
+
+# It writes cgroup.kill of the marks, so no ProtectControlGroups=, and reads
+# /proc of the sudos in them, so no ProtectProc=. All it touches is root's, and
+# systemd does the rest, so it needs no capability.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/run/recagent -/var/lib/recagent -/run/sudo-rs
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

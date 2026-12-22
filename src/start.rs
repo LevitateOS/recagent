@@ -12,6 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitCode;
 
 use recagent::exec::become_program;
+use recagent::power;
 use recagent::wire::{checked, Header, Request, HANDOVER, HEADER};
 
 fn main() -> ExitCode {
@@ -37,7 +38,13 @@ fn main() -> ExitCode {
 /// Becomes the program. It returns only when it could not: an exit code and a sentence.
 fn start(unit: &str) -> (u8, String) {
     match prepare(unit) {
-        Ok(request) => become_program(&request.args, &request.env),
+        // Here and not earlier: the unit is there now, so a stop that this does not see yet
+        // ends it (`recagent::stop`).
+        // SAFETY: getuid has no preconditions and cannot fail.
+        Ok(request) => match power::refusal(unsafe { libc::getuid() }) {
+            Some(why) => (125, why),
+            None => become_program(&request.args, &request.env),
+        },
         Err((what, error)) => (126, format!("{what}: {error}")),
     }
 }

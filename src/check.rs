@@ -2,11 +2,15 @@
 //! 11). sudo's PAM stack runs it through pam_exec: `auth` in the authentication step,
 //! `session` in the session step. It answers with its exit code alone, 0 yes and 1 no. It
 //! reads no environment, and every error is a no.
+//!
+//! `opened` and `closed`, in the session step too, note what a sudo in a mark leaves with
+//! systemd (`recagent::ledger`). Their answer decides nothing.
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use recagent::mark::{group_id, is_admin, mark_owner, ptrace_is_limited, same_namespace, MARK_GROUP};
+use recagent::{ledger, power};
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -25,6 +29,8 @@ fn main() -> ExitCode {
         // Of any account's mark, and for root too: root in a mark may call sudo again, and
         // that call must skip pam_systemd as well, or its root process leaves the mark.
         Some("session") => caller_mark().is_some(),
+        Some("opened") => note(ledger::opened),
+        Some("closed") => note(ledger::closed),
         _ => false,
     };
     if yes {
@@ -35,7 +41,8 @@ fn main() -> ExitCode {
 }
 
 /// The real user is not root, the caller is in a mark of that user and has its group,
-/// attaching to processes is limited, and the user is an administrator now.
+/// attaching to processes is limited, the user is an administrator now, and their AI is not
+/// stopped.
 fn may_become_root() -> bool {
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
@@ -44,6 +51,30 @@ fn may_become_root() -> bool {
         && has_mark_group()
         && ptrace_is_limited()
         && is_admin(uid)
+        && power::is_on(uid).unwrap_or(false)
+}
+
+/// Has the ledger of the caller's mark note this sudo.
+fn note(how: fn(u32) -> io::Result<()>) -> bool {
+    let Some(uid) = caller_mark() else {
+        return false;
+    };
+    // The real user is still the person, whose programs could end this one, and the limits are
+    // the caller's.
+    // SAFETY: neither call touches memory but `limit`, which is of the type setrlimit reads.
+    let root = unsafe {
+        for (what, most) in [
+            (libc::RLIMIT_FSIZE, libc::RLIM_INFINITY),
+            (libc::RLIMIT_AS, libc::RLIM_INFINITY),
+            (libc::RLIMIT_CPU, libc::RLIM_INFINITY),
+            (libc::RLIMIT_NOFILE, 1024),
+        ] {
+            let limit = libc::rlimit { rlim_cur: most, rlim_max: most };
+            libc::setrlimit(what, &limit);
+        }
+        libc::setresuid(0, 0, 0) == 0
+    };
+    root && how(uid).is_ok()
 }
 
 /// Whether [`MARK_GROUP`] is among the supplementary groups of this process.

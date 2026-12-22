@@ -1,0 +1,103 @@
+//! `recagent notice`: at a login, the AIs that were started for this account since the person
+//! last saw it. It is their own programs that show it and that remember what was shown, so
+//! those can hide it; the record itself they cannot change.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::{env, fs};
+
+use crate::list::{local, plain};
+use crate::mark::in_own_mark;
+use crate::record::{self, Start};
+
+/// The most programs that are named.
+const NAMED: usize = 8;
+
+/// The last start that was shown.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Seen {
+    time: u64,
+    boot: String,
+    n: u64,
+}
+
+/// Shows what is new, on standard output or as a notification of the desktop, and remembers
+/// that when it was shown.
+pub fn notice(uid: u32, desktop: bool) -> io::Result<()> {
+    // Nobody but the person counts as having seen it. A login must not wait, whatever hangs.
+    if uid == 0 || in_own_mark() {
+        return Ok(());
+    }
+    // SAFETY: alarm only sets a timer of this process, whose end is the default.
+    unsafe { libc::alarm(if desktop { 30 } else { 2 }) };
+    let own: Vec<Start> = record::starts()?.into_iter().filter(|start| start.uid == uid).collect();
+    let file = memory()?;
+    let seen: Option<Seen> = fs::read(&file).ok().and_then(|text| serde_json::from_slice(&text).ok());
+    let new = match &seen {
+        None => &own[..],
+        Some(seen) => match own.iter().position(|start| start.boot == seen.boot && start.n == seen.n) {
+            Some(last) => &own[last + 1..],
+            // The record has begun anew since.
+            None => &own[own.iter().position(|start| start.time > seen.time).unwrap_or(own.len())..],
+        },
+    };
+    let Some(last) = new.last() else { return Ok(()) };
+    let lines = lines(new);
+    if desktop {
+        notify(&lines)?;
+    } else {
+        io::stdout().write_all(lines.as_bytes())?;
+    }
+
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let draft = file.with_extension("new");
+    fs::write(&draft, serde_json::to_vec(&Seen { time: last.time, boot: last.boot.clone(), n: last.n })?)?;
+    fs::rename(draft, file)
+}
+
+/// One for each program, the last one started first.
+fn lines(new: &[Start]) -> String {
+    let mut programs: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    for start in new {
+        let name = start.program.rsplit('/').next().unwrap_or(&start.program);
+        let (count, last) = programs.entry(name).or_default();
+        *count += 1;
+        *last = start.time.max(*last);
+    }
+    let mut programs: Vec<_> = programs.into_iter().collect();
+    programs.sort_by_key(|&(_, (_, last))| std::cmp::Reverse(last));
+    let mut text = String::new();
+    for (name, (count, last)) in programs.iter().take(NAMED) {
+        let times = if *count == 1 { "once".to_owned() } else { format!("{count} times") };
+        text += &format!("Started as your AI: {}, {times}, last at {}\n", plain(name), local(*last));
+    }
+    if programs.len() > NAMED {
+        text += &format!("Started as your AI: {} other programs\n", programs.len() - NAMED);
+    }
+    text
+}
+
+fn memory() -> io::Result<PathBuf> {
+    let absolute = |name: &str| env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    let state = absolute("XDG_STATE_HOME").or_else(|| absolute("HOME").map(|home| home.join(".local/state")));
+    Ok(state.ok_or(io::ErrorKind::NotFound)?.join("recagent/seen"))
+}
+
+fn notify(lines: &str) -> io::Result<()> {
+    // Its text may be read as markup.
+    let text = lines.trim_end().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let status = Command::new("notify-send")
+        .args(["--app-name=recagent", "--icon=dialog-information", "--", "Your AI", &text])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("notify-send failed"))
+    }
+}

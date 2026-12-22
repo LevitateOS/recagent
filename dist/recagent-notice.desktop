@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AI notice
+Comment=Show which AIs were started since the last login
+Exec=recagent notice --desktop
+TryExec=notify-send
+Icon=dialog-information
+NoDisplay=true
+X-GNOME-Autostart-Phase=Applications
