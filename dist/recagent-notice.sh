@@ -7,7 +7,9 @@ case $- in
         recagent_which=--starts
         case $0 in -*) recagent_which= ;; esac
         ! shopt -q login_shell 2>/dev/null || recagent_which=
-        [ ! -x /usr/bin/recagent ] || /usr/bin/recagent notice $recagent_which 2>/dev/null || :
+        if [ -x /usr/bin/recagent ] && [ -d /var/lib/recagent ]; then
+            /usr/bin/recagent notice $recagent_which 2>/dev/null || :
+        fi
         unset recagent_which
         ;;
 esac
