@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::list::plain;
 use crate::mark::{ai_owner, control_group, mark_owner, LOOK_SLICE};
+use crate::system::has_systemd;
 use crate::systemd::systemctl;
 use crate::{ledger, power, record, wire};
 
@@ -101,7 +102,12 @@ fn stop(uid: u32, other: bool) -> (bool, String) {
     say("Not done", &wrong);
     say("These start again with the computer", &left.again);
     if !left.again.is_empty() {
-        text += &format!("\nTo keep them off: sudo systemctl disable {}", left.again.join(" "));
+        let off = if has_systemd() {
+            format!("sudo systemctl disable {}", left.again.join(" "))
+        } else {
+            left.again.iter().map(|service| format!("sudo rc-update -a delete {service}")).collect::<Vec<_>>().join(" && ")
+        };
+        text += &format!("\nTo keep them off: {off}");
     }
     text += &format!("\n{}", power::turn_on_again(uid, other));
     (wrong.is_empty() && left.left.is_empty(), text)
@@ -123,10 +129,12 @@ fn kill_marks(uid: u32, wrong: &mut Vec<String>) -> Vec<String> {
             killed &= error.kind() == io::ErrorKind::NotFound;
         }
     }
-    if !killed {
+    if !killed && has_systemd() {
         let _ = systemctl(&["kill", "--signal=KILL", "--", &all[0], &all[1]], ENDING);
     }
-    let _ = systemctl(&["stop", "--", &all[0], &all[1]], ENDING);
+    if has_systemd() {
+        let _ = systemctl(&["stop", "--", &all[0], &all[1]], ENDING);
+    }
 
     let end = Instant::now() + SETTLING;
     let alive = loop {

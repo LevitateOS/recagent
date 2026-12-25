@@ -16,16 +16,23 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use recagent::launch::{self, because, no, Answer, By, May, Order, Refusal, Terminal};
-use recagent::mark::{same_namespace, SLICE};
+use recagent::mark::{read_link_as_its_owner, same_namespace, SLICE};
 use recagent::wire::{self, checked, peer, Header, Request, HEADER};
-use recagent::{power, stop, watch};
+use recagent::{power, serve, stop, system, unit, watch};
 
 /// How long a client may take to send its request, and to take an answer.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    let (Some(own_unit), None) = (args.next(), args.next()) else {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        // Without systemd: what does its work (`recagent::serve`, `recagent::unit`).
+        ["--serve"] => return serve::main(),
+        ["--unit", ..] => return unit::main(&args[1..]),
+        ["--watch-on", socket] => return watch::main(socket.parse().ok()),
+        _ => {}
+    }
+    let [own_unit] = &args[..] else {
         eprintln!("recagent-launcher is started by recagent.socket. The command is `recagent run`.");
         return ExitCode::FAILURE;
     };
@@ -34,7 +41,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if own_unit == "--watch" {
-        return watch::main();
+        return watch::main(None);
     }
     // SAFETY: descriptor 0 is open (Rust's start-up sees to that) and nothing else here uses it.
     let client = UnixStream::from(unsafe { OwnedFd::from_raw_fd(0) });
@@ -43,7 +50,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let served = because(prepare(&client), "The launcher could not use the connection")
-        .and_then(|()| serve(&client, &own_unit));
+        .and_then(|()| answer(&client, own_unit));
     let (kind, body) = match served {
         Ok(status) => (wire::ENDED, vec![status]),
         Err(Refusal(why)) => {
@@ -62,7 +69,7 @@ fn prepare(client: &UnixStream) -> io::Result<()> {
 }
 
 /// Starts what the client asks for, and returns its exit status when it has ended.
-fn serve(client: &UnixStream, own_unit: &str) -> Answer<u8> {
+fn answer(client: &UnixStream, own_unit: &str) -> Answer<u8> {
     let caller = check_caller(client)?;
     // The starter looks again, when its unit is there: a stop meanwhile ends that one.
     if let Some(why) = power::refusal(caller.uid, false) {
@@ -107,11 +114,18 @@ fn run(client: &UnixStream, mut systemd_run: Command, unit: &str, changed: &[&st
     // The command holds the client's streams: a reader at the other end of one would wait.
     drop(systemd_run);
     let stopped = unit.to_owned();
+    let own = if system::has_systemd() { None } else { Some(pidfd_of(child.id())?) };
     std::thread::spawn(move || {
         // The client says nothing more, so an answer of any kind is its end.
         let _ = watched.read(&mut [0]);
         // Again until this process ends: the unit may not be there yet.
         loop {
+            if let Some(own) = &own {
+                // SAFETY: the null is allowed, and the call touches no memory.
+                unsafe { libc::syscall(libc::SYS_pidfd_send_signal, own.as_raw_fd(), libc::SIGTERM, std::ptr::null::<libc::siginfo_t>(), 0) };
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
             let _ = Command::new("/usr/bin/systemctl")
                 .env_clear()
                 .args(["--quiet", "stop", &stopped])
@@ -181,7 +195,8 @@ fn check_caller(client: &UnixStream) -> Answer<Caller> {
             }
         }
     }
-    let exe = because(fs::read_link(format!("/proc/{pid}/exe")), unsure)?.to_string_lossy().into_owned();
+    let exe = read_link_as_its_owner(&format!("/proc/{pid}/exe")).ok_or(io::ErrorKind::PermissionDenied.into());
+    let exe = because(exe, unsure)?.to_string_lossy().into_owned();
 
     launch::may_have_mark(peer.uid, true)?;
     // The process still exists, so all of /proc/<pid> above was about it and no later one.
@@ -214,6 +229,15 @@ fn peer_pidfd(client: &UnixStream) -> io::Result<OwnedFd> {
         checked(libc::getsockopt(client.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERPIDFD, (&raw mut fd).cast(), &mut size))?;
         checked(fd)?;
         Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+/// A descriptor of the child `pid`, which is not waited for yet.
+fn pidfd_of(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: the call returns a new descriptor that belongs to this process alone.
+    unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0);
+        Ok(OwnedFd::from_raw_fd(checked(fd as libc::c_int)?))
     }
 }
 

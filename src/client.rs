@@ -11,12 +11,12 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command, ExitCode, Stdio};
 
 use recagent::exec::become_program;
-use recagent::mark::{account, account_id, account_name, in_own_mark, is_admin, next_step};
+use recagent::mark::{account, account_id, account_name, groups, in_own_mark, is_admin, next_step};
 use recagent::wire::{self, checked, is_terminal, Request};
 use recagent::events::{Kind, KINDS};
 use recagent::launch::{self, May};
 use recagent::rules::{self, Ask, Do, Rule, Said, Shown};
-use recagent::{agents, list, notice, power};
+use recagent::{agents, list, notice, power, system, unit};
 
 const HELP: &str = "\
 Usage: recagent run PROGRAM [ARGUMENT...]
@@ -95,10 +95,20 @@ const LAST_OUTPUT: c_int = 1000;
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let first = args.first().and_then(|arg| arg.to_str());
+    // An `exec` in a container is root. The person's programs, and what they saw, are their
+    // account's.
+    if system::is_container() && is_root() && matches!(first, Some("run" | "notice")) {
+        return become_the_account(&args);
+    }
     let said = match first {
-        Some("-h" | "--help" | "help") => io::stdout().write_all(HELP.as_bytes()),
+        Some("-h" | "--help" | "help") => io::stdout().write_all(help(HELP).as_bytes()),
+        Some("serve") if system::is_container() && args.len() == 1 => {
+            let (code, why) = become_program(&[c"/usr/libexec/recagent/recagent-launcher".to_owned(), c"--serve".to_owned()], &[]);
+            say(&why);
+            return ExitCode::from(code);
+        }
         Some("-V" | "--version") => writeln!(io::stdout(), "recagent {}", env!("CARGO_PKG_VERSION")),
-        Some("run") if matches!(args.get(1).and_then(|arg| arg.to_str()), Some("-h" | "--help")) => io::stdout().write_all(HELP.as_bytes()),
+        Some("run") if matches!(args.get(1).and_then(|arg| arg.to_str()), Some("-h" | "--help")) => io::stdout().write_all(help(HELP).as_bytes()),
         Some("run") => {
             let program = args[1..].strip_prefix(&[OsString::from("--")]).unwrap_or(&args[1..]);
             return match program.first() {
@@ -108,10 +118,54 @@ fn main() -> ExitCode {
         }
         Some("rules") => return rules_of(&args[1..]),
         Some(command @ ("list" | "stop" | "resume" | "notice")) => return look_after(command, &args[1..]),
-        None if args.is_empty() => io::stdout().write_all(HELP.as_bytes()),
+        None if args.is_empty() => io::stdout().write_all(help(HELP).as_bytes()),
         _ => return fail(&format!("there is no command `{}`. `recagent --help` shows them.", list::plain(&args[0].to_string_lossy()))),
     };
     if said.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// The text of `--help`, with what a container has otherwise.
+fn help(text: &str) -> String {
+    if !system::is_container() {
+        return text.to_owned();
+    }
+    let text = text.replace("       sudo recagent", "       recagent").replace("EVENT  service_failed, disk_nearly_full, release_available or root_fell_back", "EVENT  disk_nearly_full, the one that can happen in a container");
+    format!(
+        "{text}
+This is a container. From outside put `podman exec -it acornoci` before each
+command: you are its administrator then, and need no password. `run` starts the
+program as the account acorn. `recagent serve` is the container's own command.
+"
+    )
+}
+
+/// Runs this command again as the account of the container, as if it had signed in.
+fn become_the_account(args: &[OsString]) -> ExitCode {
+    let Some(uid) = account_id(system::CONTAINER_ACCOUNT) else { return fail("this container has no account acorn.") };
+    let (Some(account), Some(groups)) = (account(uid), account(uid).and_then(|account| groups(&account))) else {
+        return fail("the account acorn could not be read.");
+    };
+    let own = agents::environment(&account);
+    let name = |entry: &CStr| entry.to_bytes().split(|&byte| byte == b'=').next().map(<[u8]>::to_vec);
+    let env: Vec<CString> = environment().into_iter().filter(|entry| !own.iter().any(|other| name(other) == name(entry))).chain(own.iter().cloned()).collect();
+    // Without a folder of its own an `exec` begins in the image's.
+    if std::env::current_dir().is_ok_and(|folder| folder == std::path::Path::new("/")) {
+        // SAFETY: the folder is a C string.
+        unsafe { libc::chdir(account.home.as_ptr()) };
+    }
+    // SAFETY: the calls change this process alone, and `groups` is read with its own size.
+    let became = unsafe {
+        checked(libc::setgroups(groups.len() as _, groups.as_ptr()))
+            .and_then(|_| checked(libc::setresgid(account.group, account.group, account.group)))
+            .and_then(|_| checked(libc::setresuid(uid, uid, uid)))
+    };
+    if let Err(error) = became {
+        return fail(&format!("the account acorn could not be used ({error})."));
+    }
+    let args = args.iter().filter_map(|arg| CString::new(arg.clone().into_vec()).ok());
+    let args: Vec<CString> = std::iter::once(c"/usr/bin/recagent".to_owned()).chain(args).collect();
+    let (_, why) = become_program(&args, &env);
+    fail(&why)
 }
 
 fn fail(why: &str) -> ExitCode {
@@ -128,16 +182,17 @@ fn look_after(command: &str, args: &[OsString]) -> ExitCode {
     let done = match (command, &args[..]) {
         ("list", options) if options.iter().all(|option| matches!(*option, "--all" | "--json")) => {
             list::list(uid, options.contains(&"--all"), options.contains(&"--json"))
-                .map_err(|error| format!("systemd did not say what runs ({error})."))
+                .map_err(|error| format!("the system did not say what runs ({error})."))
         }
         ("notice", []) => return seen(notice::notice(uid, false, false)),
         ("notice", ["--starts"]) => return seen(notice::notice(uid, false, true)),
         ("notice", ["--desktop"]) => return seen(notice::notice(uid, true, false)),
         ("stop", []) if !root => stop(None),
-        ("stop", ["--user", name]) if !root => Err(format!("another account's AI needs an administrator: sudo recagent stop --user {name}")),
+        ("stop", ["--user", name]) if !root => Err(format!("another account's AI needs an administrator: {}", system::typed(&format!("sudo recagent stop --user {name}")))),
         ("resume", [] | ["--user", _]) if !root => {
             let typed = ["sudo recagent resume"].iter().chain(&args).copied().collect::<Vec<_>>().join(" ");
             Err(match (is_admin(uid), args.is_empty()) {
+                _ if system::is_container() => format!("this needs root: {}", system::typed(&typed)),
                 (true, _) => format!("this needs your password: {typed}"),
                 (false, true) => next_step("this needs an administrator", &typed, uid, false),
                 (false, false) => format!("this needs an administrator, who runs: {typed}"),
@@ -164,7 +219,7 @@ fn rules_of(args: &[OsString]) -> ExitCode {
     let Some(args) = args else { return fail_rules(false, "the arguments are not text.") };
     let own = args.iter().position(|&arg| arg == "--").unwrap_or(args.len());
     if args[..own].iter().any(|arg| matches!(*arg, "-h" | "--help")) {
-        return if io::stdout().write_all(RULES.as_bytes()).is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        return if io::stdout().write_all(help(RULES).as_bytes()).is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     let json = args[..own].contains(&"--json");
     let said = match question(&args).and_then(ask) {
@@ -228,6 +283,16 @@ fn ask(ask: Ask) -> Result<Said, String> {
 /// tell is a no.
 fn lacks(uid: u32, program: &str) -> bool {
     let Some(account) = account(uid) else { return false };
+    if !system::has_systemd() {
+        let mut look = Command::new(launch::START);
+        look.env_clear().args(["--find", program]).stdin(Stdio::null()).stderr(Stdio::null());
+        look.current_dir(OsString::from_vec(account.home.to_bytes().to_vec()));
+        look.envs(agents::environment(&account).into_iter().filter_map(|entry| {
+            let (name, value) = entry.to_str().ok()?.split_once('=')?;
+            Some((name.to_owned(), value.to_owned()))
+        }));
+        return unit::as_account(&mut look, uid, Some(10)).is_ok() && look.output().is_ok_and(|said| said.status.success() && said.stdout == b"missing\n");
+    }
     let mut look = Command::new("/usr/bin/systemd-run");
     look.env_clear()
         .args(["--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no"])
@@ -280,11 +345,12 @@ fn question(args: &[&str]) -> Result<Ask, String> {
             typed += " ...";
         }
         let who = match what {
+            _ if system::is_container() => "Run the same from outside",
             _ if administrator => "Run the same with sudo",
             "add" => "An administrator can make it",
             _ => "An administrator runs",
         };
-        return Err(format!("{why}. {who}: sudo recagent rules {}", typed.trim_start()));
+        return Err(format!("{why}. {who}: {}", system::typed(&format!("sudo recagent rules {}", typed.trim_start()))));
     }
     let uid = if root { Some(whose(option("--user"))?) } else { None };
     let other = uid.is_some_and(|uid| uid != caller());
@@ -301,7 +367,9 @@ fn question(args: &[&str]) -> Result<Ask, String> {
                 None => Ok(usual),
                 Some(text) => text.parse().map_err(|_| format!("{name} needs a whole number.")),
             };
-            let event = option("--event").and_then(Kind::parse).ok_or_else(|| format!("name the event: --event with one of {KINDS}."))?;
+            let event = option("--event").and_then(Kind::parse).filter(|kind| !system::is_container() || *kind == Kind::DiskNearlyFull);
+            let kinds = if system::is_container() { "disk_nearly_full, the one that can happen in a container" } else { KINDS };
+            let event = event.ok_or_else(|| format!("name the event: --event with one of {kinds}."))?;
             let may = match option("--may") {
                 None | Some("look") => May::Look,
                 Some("fix") => May::Fix,
@@ -393,7 +461,11 @@ fn is_root() -> bool {
 /// that is root itself.
 fn caller() -> u32 {
     if is_root() {
-        std::env::var("SUDO_UID").ok().and_then(|uid| uid.parse().ok()).unwrap_or(0)
+        let sudo = std::env::var("SUDO_UID").ok().and_then(|uid| uid.parse().ok());
+        let named = |name: &CStr| account_id(name).filter(|&uid| uid != 0);
+        let doas = || std::env::var("DOAS_USER").ok().and_then(|name| named(&CString::new(name).ok()?));
+        let container = || system::is_container().then(|| named(system::CONTAINER_ACCOUNT)).flatten();
+        sudo.or_else(doas).or_else(container).unwrap_or(0)
     } else {
         // SAFETY: getuid has no preconditions and cannot fail.
         unsafe { libc::getuid() }
@@ -415,7 +487,7 @@ fn whose(name: Option<&str>) -> Result<u32, String> {
 /// Asks for the stop, of the own account or as root of `uid`, and waits for its end.
 fn stop(uid: Option<u32>) -> Result<String, String> {
     let socket = UnixStream::connect(wire::STOP_SOCKET).map_err(|error| {
-        format!("nothing was stopped: {} does not answer ({error}). An administrator can start it: sudo systemctl start recagent-stop.socket", wire::STOP_SOCKET)
+        format!("nothing was stopped: {} does not answer ({error}). {}", wire::STOP_SOCKET, system::start_it("recagent-stop.socket"))
     })?;
     if let Some(uid) = uid {
         let own = if uid == caller() { " own" } else { "" };
@@ -485,8 +557,9 @@ fn run(program: &[OsString]) -> ExitCode {
         Ok(socket) => socket,
         Err(error) => {
             return fail(&format!(
-                "the launcher does not answer at {} ({error}). An administrator can start it: sudo systemctl start recagent.socket",
-                wire::SOCKET
+                "the launcher does not answer at {} ({error}). {}",
+                wire::SOCKET,
+                system::start_it("recagent.socket")
             ))
         }
     };
@@ -505,7 +578,8 @@ fn run(program: &[OsString]) -> ExitCode {
         Ok((_, why, _)) => return fail(&String::from_utf8_lossy(&why)),
         Err(error) => {
             return fail(&format!(
-                "the launcher ended the connection ({error}). It takes 64 programs of one account at a time; `sudo journalctl -u recagent.socket` has more."
+                "the launcher ended the connection ({error}). It takes 64 programs of one account at a time; `{}` has more.",
+                system::log_of_unit("recagent.socket")
             ))
         }
     };

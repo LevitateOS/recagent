@@ -12,9 +12,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::mark::{account_name, group_id, is_admin, ptrace_is_limited, LOOK_SLICE, MARK_GROUP};
 use crate::wire::{checked, Header, Request, HANDOVER};
-use crate::{agents, ledger, look, power, record};
+use crate::{agents, ledger, look, power, record, system, unit};
 
 pub const START: &str = "/usr/libexec/recagent/recagent-start";
+const HANDED: &str = "The launcher could not hand the request over";
 /// The number of the last mark of this boot.
 const COUNTER: &str = "/run/recagent/number";
 /// What keeps the scheme whole (hole 14), each beside the release's copy.
@@ -34,7 +35,7 @@ pub fn no<T>(why: impl Into<String>) -> Answer<T> {
 
 /// Turns an error into the refusal `what` with it.
 pub fn because<T>(result: io::Result<T>, what: &str) -> Answer<T> {
-    result.or_else(|error| no(format!("{what} ({error}). `sudo journalctl -u 'recagent*'` has more.")))
+    result.or_else(|error| no(format!("{what} ({error}). `{}` has more.", system::log_of_unit("'recagent*'"))))
 }
 
 /// What the AI may do.
@@ -81,7 +82,8 @@ pub fn may_have_mark(uid: u32, run: bool) -> Answer<()> {
         let ask = if run { "Start the program without `recagent run`, or ask" } else { "Ask" };
         return no(format!("Your account is no administrator, so an AI of yours cannot have root. {ask} an administrator to run: sudo usermod -aG wheel {name}"));
     }
-    if !ptrace_is_limited() {
+    // A container cannot set it: it is the computer's (docs/ai-accounts.md, section 15).
+    if !system::is_container() && !ptrace_is_limited() {
         return no("Programs of your account can reach into each other (kernel.yama.ptrace_scope is 0), so giving your AI root would give it to all of them. An administrator can set it back: sudo sysctl kernel.yama.ptrace_scope=1");
     }
     Ok(())
@@ -94,12 +96,17 @@ pub fn may_have_mark(uid: u32, run: bool) -> Answer<()> {
 pub fn start(order: Order, run: impl FnOnce(Command, &str, &[&str], Option<Terminal>) -> io::Result<()>) -> Answer<u8> {
     let Order { uid, may, header, request, message, mut streams, input, own_unit, longest, by } = order;
     let Some(mark_group) = group_id(MARK_GROUP) else {
-        return no("The group agentmark does not exist. An administrator can make it with: sudo systemd-sysusers");
+        return no(format!("The group agentmark does not exist. An administrator can make it with: {}", system::group_again()));
     };
+    if system::is_container() && !unit::can_have_groups() {
+        return no(format!("{}.", system::NEEDS));
+    }
 
     let number = because(next_number(), "The launcher could not number the mark")?;
     let unit = format!("{}-{uid}-{number}.service", if may == May::Fix { "agent" } else { "look" });
-    let changed: Vec<&str> = SHIPPED.iter().filter(|(live, copy)| !same_file(live, copy)).map(|(live, _)| *live).collect();
+    // Without systemd sudo's PAM file needs no second one.
+    let shipped = SHIPPED.iter().filter(|(live, _)| system::has_systemd() || !live.ends_with("sudo-session"));
+    let changed: Vec<&str> = shipped.filter(|(live, copy)| !same_file(live, copy)).map(|(live, _)| *live).collect();
     let program = request.args.first().map(|name| beginning(&name.to_string_lossy(), 256)).unwrap_or_default();
     let arguments = request.args.len() - 1;
     let record = Start {
@@ -121,7 +128,7 @@ pub fn start(order: Order, run: impl FnOnce(Command, &str, &[&str], Option<Termi
         None
     };
     let handover = Handover::new(&unit);
-    let handed = "The launcher could not hand the request over";
+    let handed = HANDED;
     // Held open until the end, so that the starter, which reads it, never waits for a writer.
     // The walls of `look` hide the folder, so there the request comes first on standard input.
     let (pipe, rest) = if may == May::Fix {
@@ -138,34 +145,13 @@ pub fn start(order: Order, run: impl FnOnce(Command, &str, &[&str], Option<Termi
     let known = agents::find(&program).map_or("", |agent| agent.name);
     // They can hold secrets, and this process lives as long as the mark.
     drop((message, request));
-    let mut systemd_run = Command::new("/usr/bin/systemd-run");
-    systemd_run
-        .env_clear()
-        .args(["--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no"])
-        .arg(format!("--unit={unit}"))
-        .args(["-p", &format!("User={uid}")])
-        // The mark ends with its main process, and with this launcher.
-        .args(["-p", "KillMode=control-group", "-p", "SendSIGHUP=yes", "-p", "TimeoutStopSec=10s"])
-        .args(["-p", &format!("BindsTo={own_unit}"), "-p", &format!("After={own_unit}")])
-        // The kernel ending one hungry program of the agent's does not end the agent.
-        .args(["-p", "OOMPolicy=continue"])
-        // systemd-run answers 0 for a program that ended by SIGTERM and 255 for other
-        // signals, so the starter's second use writes down how the program really ended.
-        .args(["-p", &format!("ExecStopPost=+{START} --ended {}", if may == May::Fix { handover.end.display().to_string() } else { look::ENDED.to_owned() })]);
-    if let Some(longest) = longest {
-        systemd_run.args(["-p", &format!("RuntimeMaxSec={}", longest.as_secs())]);
-    }
-    if may == May::Fix {
-        systemd_run.args(["--slice=agent.slice", "-p", "SupplementaryGroups=agentmark", "-p", "KeyringMode=shared"]);
-        systemd_run.args(["--", START, &unit]);
+    let mut systemd_run = if system::has_systemd() {
+        with_systemd(uid, may, &unit, own_unit, longest, &handover, known)?
     } else {
         because(File::create_new(&handover.end), handed)?;
-        systemd_run.args(["-p", &format!("BindPaths={}:{}", handover.end.display(), look::ENDED)]);
-        for wall in look::walls(uid)? {
-            systemd_run.args(["-p", &wall]);
-        }
-        systemd_run.args([&format!("--slice={LOOK_SLICE}"), "--", START, "--look", known]);
-    }
+        let program = if may == May::Fix { [START, &unit].to_vec() } else { [START, "--look", known].to_vec() };
+        because(unit::command(&unit, uid, may, &handover.end, longest, &program), handed)?
+    };
     let mut streams = streams.into_iter();
     for stream in 0..3 {
         let given = match &terminal {
@@ -183,8 +169,8 @@ pub fn start(order: Order, run: impl FnOnce(Command, &str, &[&str], Option<Termi
     }
 
     // The last thing before the start, so that a line without an end is a start.
-    let failed = "The start could not be written to /var/lib/recagent/marks, so nothing was started. An administrator can make room, or make the folder again with `sudo systemd-tmpfiles --create recagent.conf`";
-    because(record::write(&record), failed)?;
+    let failed = "The start could not be written to /var/lib/recagent/marks, so nothing was started. An administrator can make room, or make the folder again with";
+    because(record::write(&record), &format!("{failed} `{}`", system::folders_again()))?;
     eprintln!("{unit}: uid {uid} starts {program:?} with {arguments} arguments: {}", serde_json::to_string(&by).unwrap_or_default());
     if !changed.is_empty() {
         eprintln!("{unit}: not as this release ships them: {}", changed.join(" "));
@@ -209,9 +195,42 @@ pub fn start(order: Order, run: impl FnOnce(Command, &str, &[&str], Option<Termi
     }
     match status {
         Some(status) if started => Ok(status),
-        _ if started => no(format!("The program ran, but how it ended is not known. `sudo journalctl -u {unit}` has more.")),
-        _ => no(format!("systemd could not start the program. `sudo journalctl -u {unit}` says why.")),
+        _ if started => no(format!("The program ran, but how it ended is not known. `{}` has more.", system::log_of_unit(&unit))),
+        _ => no(format!("{} could not start the program. `{}` says why.", if system::has_systemd() { "systemd" } else { "recagent" }, system::log_of_unit(&unit))),
     }
+}
+
+/// systemd-run with all but the program's streams.
+fn with_systemd(uid: u32, may: May, unit: &str, own_unit: &str, longest: Option<Duration>, handover: &Handover, known: &str) -> Answer<Command> {
+    let mut systemd_run = Command::new("/usr/bin/systemd-run");
+    systemd_run
+        .env_clear()
+        .args(["--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no"])
+        .arg(format!("--unit={unit}"))
+        .args(["-p", &format!("User={uid}")])
+        // The mark ends with its main process, and with this launcher.
+        .args(["-p", "KillMode=control-group", "-p", "SendSIGHUP=yes", "-p", "TimeoutStopSec=10s"])
+        .args(["-p", &format!("BindsTo={own_unit}"), "-p", &format!("After={own_unit}")])
+        // The kernel ending one hungry program of the agent's does not end the agent.
+        .args(["-p", "OOMPolicy=continue"])
+        // systemd-run answers 0 for a program that ended by SIGTERM and 255 for other
+        // signals, so the starter's second use writes down how the program really ended.
+        .args(["-p", &format!("ExecStopPost=+{START} --ended {}", if may == May::Fix { handover.end.display().to_string() } else { look::ENDED.to_owned() })]);
+    if let Some(longest) = longest {
+        systemd_run.args(["-p", &format!("RuntimeMaxSec={}", longest.as_secs())]);
+    }
+    if may == May::Fix {
+        systemd_run.args(["--slice=agent.slice", "-p", "SupplementaryGroups=agentmark", "-p", "KeyringMode=shared"]);
+        systemd_run.args(["--", START, unit]);
+    } else {
+        because(File::create_new(&handover.end), HANDED)?;
+        systemd_run.args(["-p", &format!("BindPaths={}:{}", handover.end.display(), look::ENDED)]);
+        for wall in look::walls(uid)? {
+            systemd_run.args(["-p", &wall]);
+        }
+        systemd_run.args([&format!("--slice={LOOK_SLICE}"), "--", START, "--look", known]);
+    }
+    Ok(systemd_run)
 }
 
 /// A pipe that holds `parts` and then ends.

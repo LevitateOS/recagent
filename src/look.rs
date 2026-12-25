@@ -8,7 +8,7 @@
 //! systemd, not the launcher, not an SSH agent or a terminal multiplexer, not sshd.
 //!
 //! systemd passes over a limit that this kernel lacks, so [`check`] tries each inside, before
-//! the agent program starts.
+//! the agent program starts. Without systemd `crate::walls` makes them.
 
 use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
@@ -20,6 +20,7 @@ use std::path::Path;
 use crate::agents::Copy;
 use crate::launch::{no, Answer};
 use crate::mark::{account, group_id, MARK_GROUP};
+use crate::walls::is_kept_from;
 
 /// The one folder on no disk that is the agent program's own.
 const PRIVATE: &str = "/run/agent";
@@ -93,8 +94,10 @@ pub fn walls(uid: u32) -> Answer<Vec<String>> {
     Ok(walls)
 }
 
-/// Tries the walls from inside. The answer is the first that does not hold.
-pub fn check(home: &CStr) -> Result<(), &'static str> {
+/// Tries the walls from inside. The answer is the first that does not hold. A container has no
+/// namespace of processes and no wall in front of `lo` (`crate::walls`), so there it tries what
+/// it can do to `other`, a process outside.
+pub fn check(home: &CStr, other: Option<libc::pid_t>) -> Result<(), &'static str> {
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
     let is = |name: &str, value: &str| status.lines().any(|line| line.strip_prefix(name).is_some_and(|rest| rest.trim() == value));
     let mark = group_id(MARK_GROUP).map(|group| group.to_string());
@@ -114,9 +117,9 @@ pub fn check(home: &CStr) -> Result<(), &'static str> {
         (is("NoNewPrivs:", "1") && is("CapBnd:", "0000000000000000") && is("Seccomp:", "2"), "it could get rights"),
         (groups.is_some_and(|groups| !groups.split_whitespace().any(|group| Some(group) == mark.as_deref())), "it has the group of a mark"),
         (namespace != 0, "it could make a namespace"),
-        (first, "it could see other processes"),
+        (other.map_or(first, is_kept_from), if other.is_none() { "it could see other processes" } else { "it could reach into other processes" }),
         (socket < 0 && socket_error == Some(libc::EAFNOSUPPORT), "it could reach other programs through a socket"),
-        (silent("0.0.0.0:0", "127.0.0.1:9") && silent("[::]:0", "[::1]:9"), "it could reach this computer's own network services"),
+        (other.is_some() || (silent("0.0.0.0:0", "127.0.0.1:9") && silent("[::]:0", "[::1]:9")), "it could reach this computer's own network services"),
         (home_error == Some(libc::EROFS), "it could write in the home folder"),
         (fails("/run/dbus") && fails("/run/user") && fails("/run/recagent"), "it could see the folders of running services"),
     ];

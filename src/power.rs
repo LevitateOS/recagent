@@ -8,6 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 use crate::mark::{account_name, is_admin, next_step};
+use crate::system::{folders_again, is_container};
 
 const OFF: &str = "/var/lib/recagent/off";
 
@@ -30,7 +31,7 @@ pub fn is_on(uid: u32) -> io::Result<bool> {
 /// How the AI of `uid` is turned on again, for that person, or with `other` for root acting for
 /// somebody else.
 pub fn turn_on_again(uid: u32, other: bool) -> String {
-    if !other && is_admin(uid) {
+    if !other && is_admin(uid) && !is_container() {
         "To turn it on again, run in your own terminal: sudo recagent resume (it asks for your password)".to_owned()
     } else {
         next_step("To turn it on again", "sudo recagent resume", uid, other)
@@ -48,7 +49,7 @@ pub fn refusal(uid: u32, other: bool) -> Option<String> {
     match is_on(uid) {
         Ok(true) => None,
         Ok(false) => Some(format!("{} is stopped. {}", whose_ai(uid, other), turn_on_again(uid, other))),
-        Err(error) => Some(format!("Whether your AI is stopped could not be read from {OFF} ({error}), so nothing was started. An administrator can make the folder again: sudo systemd-tmpfiles --create recagent.conf")),
+        Err(error) => Some(format!("Whether your AI is stopped could not be read from {OFF} ({error}), so nothing was started. An administrator can make the folder again: {}", folders_again())),
     }
 }
 

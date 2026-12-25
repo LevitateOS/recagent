@@ -145,6 +145,11 @@ impl Event {
 /// The full name of a service, with `.service`.
 pub fn service_name(name: &str) -> Option<String> {
     only(name, 256, b"@._:-+\\")?;
+    // OpenRC's services have a name and no more.
+    if !crate::system::has_systemd() {
+        let name = name.strip_suffix(".service").unwrap_or(name);
+        return (!name.starts_with('-') && !name.is_empty()).then(|| name.to_owned());
+    }
     let whole = if name.ends_with(".service") { name.to_owned() } else { format!("{name}.service") };
     (!name.starts_with('-')).then_some(whole)
 }

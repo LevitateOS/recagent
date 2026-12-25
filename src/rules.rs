@@ -273,7 +273,7 @@ pub struct Shown {
 
 /// What the watcher answers to `ask`.
 pub fn ask(ask: &Ask) -> Result<Said, String> {
-    let gone = |error: io::Error| format!("The rules cannot be reached at {SOCKET} ({error}). An administrator can start their service: sudo systemctl start recagent-rules.socket");
+    let gone = |error: io::Error| format!("The rules cannot be reached at {SOCKET} ({error}). {}", crate::system::start_it("recagent-rules.socket"));
     let mut socket = std::os::unix::net::UnixStream::connect(SOCKET).map_err(gone)?;
     let mut line = serde_json::to_vec(ask).map_err(|error| error.to_string())?;
     line.push(b'\n');

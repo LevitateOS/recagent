@@ -83,6 +83,9 @@ pub fn environment(account: &Account) -> Vec<CString> {
         "/usr/local/bin",
         "/usr/bin",
         "/usr/sbin",
+        // Folders of their own on AcornOS, and the same two elsewhere.
+        "/bin",
+        "/sbin",
     ]
     .iter()
     .map(|folder| match folder.strip_prefix('~') {

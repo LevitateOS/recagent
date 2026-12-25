@@ -12,8 +12,14 @@ pub const QUESTION: Duration = Duration::from_secs(1);
 /// What `systemctl` prints for `args`, and whether it ended well. It is an error when it takes
 /// longer than `limit`; what it asked systemd for goes on.
 pub fn systemctl(args: &[&str], limit: Duration) -> io::Result<(bool, String)> {
-    let mut child = Command::new("/usr/bin/systemctl")
+    ask("/usr/bin/systemctl", args, limit)
+}
+
+/// The same for another `program`.
+pub fn ask(program: &str, args: &[&str], limit: Duration) -> io::Result<(bool, String)> {
+    let mut child = Command::new(program)
         .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .args(args)
         .current_dir("/")
         .stdin(Stdio::null())

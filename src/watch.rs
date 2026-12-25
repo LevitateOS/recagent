@@ -8,8 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -19,10 +19,11 @@ use std::{io, thread};
 
 use crate::events::{Event, Kind};
 use crate::launch::{self, now, By, May, Order, Refusal};
-use crate::mark::{account, is_admin, next_step};
+use crate::mark::{account, account_id, is_admin, next_step};
 use crate::rules::{self, Ask, Do, Kept, Rule, Said, Set, Shown, DAY};
 use crate::wire::{self, Header, Request};
-use crate::{agents, power, record};
+use crate::unit::{as_account, without_rights};
+use crate::{agents, power, record, system};
 
 const OWN_UNIT: &str = "recagent-watch.service";
 const RECMCP: &str = "/usr/bin/recmcp";
@@ -65,8 +66,9 @@ struct Watcher {
     news: Sender<News>,
 }
 
-pub fn main() -> ExitCode {
-    match watch() {
+/// `socket`: the descriptor of the rules' socket. Nothing when systemd gives it.
+pub fn main(socket: Option<RawFd>) -> ExitCode {
+    match watch(socket) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("the rules are not watched: {error}");
@@ -75,12 +77,13 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn watch() -> io::Result<()> {
-    if std::env::var("LISTEN_FDS").as_deref() != Ok("1") {
+fn watch(socket: Option<RawFd>) -> io::Result<()> {
+    if socket.is_none() && std::env::var("LISTEN_FDS").as_deref() != Ok("1") {
         return Err(io::Error::other("systemd starts this, with recagent-rules.socket"));
     }
-    // SAFETY: systemd's protocol says that descriptor 3 is the one socket, and it is taken once.
-    let socket = UnixListener::from(unsafe { OwnedFd::from_raw_fd(3) });
+    // SAFETY: systemd's protocol says that descriptor 3 is the one socket, and `crate::serve`
+    // names it. It is taken once.
+    let socket = UnixListener::from(unsafe { OwnedFd::from_raw_fd(socket.unwrap_or(3)) });
     // SAFETY: the call sets a flag of the descriptor and touches no memory.
     wire::checked(unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
     socket.set_nonblocking(false)?;
@@ -255,7 +258,7 @@ impl Watcher {
     }
 
     fn keep(&mut self, uid: u32, set: Set) -> Result<(), String> {
-        rules::save(uid, &set).map_err(|error| format!("The rules could not be written to /var/lib/recagent/rules ({error}). An administrator can make room, or make the folder again with: sudo systemd-tmpfiles --create recagent.conf"))?;
+        rules::save(uid, &set).map_err(|error| format!("The rules could not be written to /var/lib/recagent/rules ({error}). An administrator can make room, or make the folder again with: {}", system::folders_again()))?;
         if set.is_nothing() {
             self.sets.remove(&uid);
         } else {
@@ -314,7 +317,7 @@ impl Watcher {
         };
         let mut set = match self.sets.get(&uid) {
             Some(Ok(set)) => set.clone(),
-            Some(Err(why)) => return Err(format!("The rules of {name} cannot be read ({why}), so none of them starts anything. An administrator can remove them: sudo rm /var/lib/recagent/rules/{uid}.json and then sudo systemctl restart {OWN_UNIT}")),
+            Some(Err(why)) => return Err(format!("The rules of {name} cannot be read ({why}), so none of them starts anything. An administrator can remove them: sudo rm /var/lib/recagent/rules/{uid}.json and then {}", if system::has_systemd() { format!("sudo systemctl restart {OWN_UNIT}") } else { system::folders_again().to_owned() })),
             None => Set { account: name.clone(), off: false, rules: Vec::new() },
         };
         let there = |set: &Set, name: &str| match set.rules.iter().find(|kept| kept.rule.name == name) {
@@ -369,9 +372,10 @@ impl Watcher {
                 self.waiting.retain(|one| one.uid != uid || one.name != which);
                 self.waiting.push(Waiting { uid, name: which.clone(), event, trial: true, not_before: 0 });
                 done(format!(
-                    "The rule {which} {} with a made-up event. It counts as one of its starts in 24 hours. `recagent list{}` shows it while it runs, and what it says is in: sudo journalctl -t recagent-{which}",
+                    "The rule {which} {} with a made-up event. It counts as one of its starts in 24 hours. `recagent list{}` shows it while it runs, and what it says is in: {}",
                     if busy { "starts when the AI that runs has ended," } else { "is being started" },
-                    if other { " --all" } else { "" }
+                    if other { " --all" } else { "" },
+                    system::log_of(&format!("recagent-{which}"))
                 ))
             }
             Do::Add(rule) => {
@@ -520,7 +524,7 @@ fn run(uid: u32, account: &str, rule: &Rule, event: &Event, news: &Sender<News>)
         Ok(status) => format!("ended with an error (status {status}), within {minutes} min"),
         Err(Refusal(why)) => format!("did not run to its end. {}", why.trim_end_matches('.')),
     };
-    let journal = next_step("What it said", &format!("sudo journalctl -t recagent-{}", rule.name), uid, false);
+    let journal = next_step("What it said", &system::log_of(&format!("recagent-{}", rule.name)), uid, false);
     let text = format!("Rule {}: {program} {end}. {journal}", rule.name);
     eprintln!("uid {uid}: {text}");
     let _ = news.send(News::Ended(uid));
@@ -539,8 +543,8 @@ fn run_agent(uid: u32, rule: &Rule, event: &Event, started: impl FnOnce()) -> la
     let message = request.encode([false; 3], 0o022, 0, 0);
     let header = message.as_deref().and_then(|message| Header::parse(message.first_chunk()?));
     let (Some(message), Some(header)) = (message, header) else { return launch::no("The command is too long.") };
-    let output = launch::because(journal(&format!("recagent-{}", rule.name)), "The journal could not be reached")?;
-    let again = launch::because(output.try_clone(), "The journal could not be reached")?;
+    let output = launch::because(journal(&format!("recagent-{}", rule.name)), "The log could not be reached")?;
+    let again = launch::because(output.try_clone(), "The log could not be reached")?;
     let order = Order {
         uid,
         may: rule.may,
@@ -566,6 +570,10 @@ fn run_agent(uid: u32, rule: &Rule, event: &Event, started: impl FnOnce()) -> la
 fn input(rule: &Rule, event: &Event) -> String {
     let may = if rule.may == May::Fix {
         "You run as this person, and `sudo -n COMMAND` gives you root."
+    } else if system::is_container() {
+        "You may only look. The home folder and the system are read-only and there is no root. This is a container without services."
+    } else if !system::has_systemd() {
+        "You may only look. The home folder and the system are read-only, there is no root, and `rc-service` and programs that need a running service of this computer do not answer. The files in /etc, /usr and /var/log that this person may read do."
     } else {
         "You may only look. The home folder and the system are read-only, there is no root, and `systemctl` and programs that need a running service of this computer do not answer. `journalctl` and the files in /etc and /usr do."
     };
@@ -577,12 +585,46 @@ fn input(rule: &Rule, event: &Event) -> String {
 
 /// A stream whose lines go to the journal under `name`, by journald's own protocol.
 fn journal(name: &str) -> io::Result<OwnedFd> {
+    if !system::has_systemd() {
+        return log(name);
+    }
     let mut stream = UnixStream::connect("/run/systemd/journal/stdout")?;
     stream.shutdown(std::net::Shutdown::Read)?;
     // The name, the unit, the priority, whether `<N>` before a line sets it, and three places
     // the lines could go to besides.
     stream.write_all(format!("{name}\n\n6\n0\n0\n0\n0\n").as_bytes())?;
     Ok(stream.into())
+}
+
+/// The same without systemd: into the syslog, or in a container to its first process's output,
+/// which the engine keeps.
+fn log(name: &str) -> io::Result<OwnedFd> {
+    /// What one line of BusyBox's syslogd has room for.
+    const LONGEST: usize = 800;
+    let (reader, writer) = io::pipe()?;
+    let syslog = if system::is_container() {
+        None
+    } else {
+        let socket = UnixDatagram::unbound()?;
+        socket.connect("/dev/log")?;
+        Some(socket)
+    };
+    let name = name.to_owned();
+    thread::spawn(move || {
+        let mut lines = BufReader::new(reader);
+        let mut line = Vec::new();
+        while lines.by_ref().take(LONGEST as u64).read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+            let text: String = String::from_utf8_lossy(&line).trim_end().chars().map(|letter| if letter.is_control() { ' ' } else { letter }).collect();
+            match &syslog {
+                // user.info
+                Some(syslog) if !text.is_empty() => drop(syslog.send(format!("<14>{name}: {text}").as_bytes())),
+                None if !text.is_empty() => eprintln!("{name}: {text}"),
+                _ => {}
+            }
+            line.clear();
+        }
+    });
+    Ok(writer.into())
 }
 
 /// Held while there is something to send, see [`SENDING`].
@@ -603,10 +645,34 @@ impl Drop for Sending {
 
 // ---------------------------------------------------------------- recmcp
 
+/// The account of `recmcp events` where systemd does not make one for it.
+const EVENTS_ACCOUNT: &std::ffi::CStr = c"recagent-events";
+
+/// What recmcp has where no unit limits it.
+enum Rights {
+    /// Root's files.
+    Files,
+    /// An account of its own.
+    None,
+}
+
 /// A command of recmcp in a unit of its own, which ends with this one.
-fn recmcp(unit: &str, properties: &[&str], args: &[&str], output: Stdio) -> io::Result<Child> {
+fn recmcp(unit: &str, properties: &[&str], without_systemd: Rights, args: &[&str], output: Stdio) -> io::Result<Child> {
     if !std::path::Path::new(RECMCP).exists() {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("this system has no {RECMCP}")));
+    }
+    if !system::has_systemd() {
+        let mut command = Command::new(RECMCP);
+        command.env_clear().env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin").current_dir("/").args(args);
+        match without_systemd {
+            // Root's, for the person's settings, and without root's rights over the system.
+            Rights::Files => without_rights(&mut command, 20),
+            Rights::None => {
+                let nobody = account_id(EVENTS_ACCOUNT).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the account recagent-events does not exist"))?;
+                as_account(&mut command, nobody, None)?;
+            }
+        }
+        return command.stdin(Stdio::piped()).stdout(output).spawn();
     }
     let mut command = Command::new("/usr/bin/systemd-run");
     command.env_clear().args(["--quiet", "--collect", "--wait", "--pipe", "--expand-environment=no", &format!("--unit={unit}")]);
@@ -645,7 +711,7 @@ fn tell(account: &str, text: &str) -> Told {
     // No `SuccessExitStatus=`: with it systemd-run answers 0, and 3, no way to the person, would
     // read as sent.
     let send = || -> io::Result<Option<i32>> {
-        let mut child = recmcp(&unit, &["RuntimeMaxSec=20", "ProtectHome=yes"], &["tell", "--user", account], Stdio::inherit())?;
+        let mut child = recmcp(&unit, &["RuntimeMaxSec=20", "ProtectHome=yes"], Rights::Files, &["tell", "--user", account], Stdio::inherit())?;
         // Dropped at once, which is the end of the text.
         let written = child.stdin.take().map_or(Ok(()), |mut input| input.write_all(text.as_bytes()));
         let status = child.wait()?;
@@ -666,7 +732,7 @@ fn listen(to: &Sender<News>) {
     loop {
         // An account of its own for as long as it runs, that may read the log and nothing else.
         // The one of a watcher before this may still be ending.
-        let child = recmcp(&format!("recagent-events-{}.service", std::process::id()), &["DynamicUser=yes", "SupplementaryGroups=systemd-journal", "RestrictAddressFamilies=AF_UNIX"], &["events"], Stdio::piped());
+        let child = recmcp(&format!("recagent-events-{}.service", std::process::id()), &["DynamicUser=yes", "SupplementaryGroups=systemd-journal", "RestrictAddressFamilies=AF_UNIX"], Rights::None, &["events"], Stdio::piped());
         let ended = child.and_then(|mut child| {
             // Its end is the end of the command, so it is held until then.
             let _input = child.stdin.take();

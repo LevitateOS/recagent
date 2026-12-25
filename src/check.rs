@@ -10,6 +10,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use recagent::mark::{group_id, is_admin, mark_owner, ptrace_is_limited, same_namespace, MARK_GROUP};
+use recagent::system::is_container;
 use recagent::{ledger, power};
 
 fn main() -> ExitCode {
@@ -49,7 +50,7 @@ fn may_become_root() -> bool {
     uid != 0
         && caller_mark() == Some(uid)
         && has_mark_group()
-        && ptrace_is_limited()
+        && (is_container() || ptrace_is_limited())
         && is_admin(uid)
         && power::is_on(uid).unwrap_or(false)
 }

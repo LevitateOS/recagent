@@ -42,7 +42,12 @@ fn main() -> ExitCode {
             find(program);
             return ExitCode::SUCCESS;
         }
-        ["--look", agent] => look(agent),
+        ["--look", agent] => look(agent, None),
+        // In a container: a process outside the walls to try them on.
+        ["--look", agent, other] => match other.parse() {
+            Ok(other) => look(agent, Some(other)),
+            Err(_) => (125, "the walls could not be tried".to_owned()),
+        },
         [unit] => start(unit),
         _ => (126, "the launcher starts this program. The command is `recagent run`".to_owned()),
     };
@@ -65,12 +70,12 @@ fn start(unit: &str) -> (u8, String) {
     become_it(request.map_err(|error| ("the launcher's request could not be read".to_owned(), error)).and_then(prepare))
 }
 
-fn look(agent: &str) -> (u8, String) {
+fn look(agent: &str, other: Option<libc::pid_t>) -> (u8, String) {
     // SAFETY: getuid has no preconditions and cannot fail.
     let Some(account) = account(unsafe { libc::getuid() }) else {
         return (125, "this account does not exist".to_owned());
     };
-    if let Err(why) = look::check(&account.home) {
+    if let Err(why) = look::check(&account.home, other) {
         return (125, format!("the walls of `look` do not hold on this system ({why}), so nothing was started"));
     }
     // SAFETY: descriptor 0 is open (Rust's start-up sees to that); it is never closed here,

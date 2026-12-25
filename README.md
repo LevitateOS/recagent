@@ -1,7 +1,8 @@
 # recagent
 
-The person's AI and root (`docs/ai-accounts.md`), on the systems with sudo and
-systemd: LevitateOS and EmberOS.
+The person's AI and root (`docs/ai-accounts.md`), on LevitateOS, EmberOS, AcornOS
+and in the container AcornOCI. This page describes the systems with systemd; "Without
+systemd" says what differs on the other two.
 
 A mark is the control group `/agent.slice/agent-<uid>-<n>.service`, seen from
 the first cgroup and user namespaces. root's launcher makes it, and sudo asks no
@@ -196,6 +197,37 @@ What `look` does not close: it can read what the person can read, but `~/.ssh`, 
 send it over the network. A model on this computer itself cannot be reached, and
 `systemctl` does not answer.
 
+## Without systemd
+
+The commands, their words and what they do are the same on AcornOS and in AcornOCI
+(`docs/ai-accounts.md`, section 15).
+
+- `recagent-launcher --serve` listens on the three sockets and starts itself for each
+  connection, and the watcher while there is something to watch. On AcornOS the OpenRC
+  service `recagent` runs it. In AcornOCI it is the container's command, `recagent
+  serve`, and also collects ended processes. When it stops, every AI ends.
+- `recagent-launcher --unit` makes the control group, with the same name and place,
+  starts the program in it and ends the rest: SIGTERM, and ten seconds later
+  `cgroup.kill`.
+- The ledger has OpenRC's services and recmcp's control groups `/recmcp.PID`. A
+  container has neither.
+- `src/walls.rs` makes the walls of `look`. In a container a user namespace and Landlock
+  (Linux 6.12 or newer) take the place of the process namespace, and network services in
+  the container itself can be reached.
+- `recmcp events` runs as the account `recagent-events`.
+- What the agent of a rule says is in `/var/log/messages` on AcornOS, and in `podman
+  logs acornoci`.
+- A container can have one event, `disk_nearly_full`. It has to be made for recagent:
+
+```sh
+podman run -d --systemd=always --restart unless-stopped --name acornoci \
+    -v acornoci-home:/var/home/acorn ghcr.io/levitateos/acornoci recagent serve
+podman exec -it acornoci recagent run codex
+```
+
+There `ptrace_scope` is the computer's, and nothing asks for it. Where it is 0, another
+program of `acorn` can take over a marked AI and with it root of the container.
+
 ## recagent notice
 
 When the person's AI is stopped, the sentence of `recagent list` that says so,
@@ -210,7 +242,8 @@ seconds (30 on the desktop). What was shown is in
 
 ## recagent-check
 
-`distro/builder/os-recipes/sudo.rhai` writes the PAM lines.
+`distro/builder/os-recipes/sudo.rhai` writes the PAM lines, and for AcornOS
+`alpine-apk-package-effects.rhai`.
 
 | Call | Yes (exit 0) when |
 |---|---|

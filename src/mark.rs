@@ -4,6 +4,8 @@ use std::ffi::{CStr, CString, OsStr};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use crate::system;
+
 /// The group whose members may use sudo.
 pub const ADMIN_GROUP: &CStr = c"wheel";
 /// The group the launcher gives a mark, with no members. The sudoers settings of marked
@@ -45,8 +47,31 @@ pub fn group_id(name: &CStr) -> Option<libc::gid_t> {
 /// Whether `process`, a pid, a pid/task/tid or `self`, is in the same namespace of `kind` as
 /// process 1.
 pub fn same_namespace(process: &str, kind: &str) -> bool {
-    let link = |process: &str| std::fs::read_link(format!("/proc/{process}/ns/{kind}")).ok();
+    let link = |process: &str| read_link_as_its_owner(&format!("/proc/{process}/ns/{kind}"));
     matches!((link(process), link("1")), (Some(own), Some(first)) if own.as_os_str() == OsStr::new(&first))
+}
+
+/// Reads a link in /proc of a process, which the kernel shows to root with all its rights and to
+/// the account of that process. In a container root has not all of them, so there it asks as
+/// that account.
+pub fn read_link_as_its_owner(link: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let read = std::fs::read_link(link);
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if read.is_ok() || !crate::system::is_container() || unsafe { libc::geteuid() } != 0 {
+        return read.ok();
+    }
+    let owner = std::fs::metadata(std::path::Path::new(link).ancestors().find(|folder| folder.join("status").is_file())?).ok()?;
+    // SAFETY: the calls change what files this thread may open, and put it back. They touch no
+    // memory.
+    unsafe {
+        let group = libc::setfsgid(owner.gid());
+        let user = libc::setfsuid(owner.uid());
+        let read = std::fs::read_link(link).ok();
+        libc::setfsuid(user as libc::uid_t);
+        libc::setfsgid(group as libc::gid_t);
+        read
+    }
 }
 
 /// The uid in the text of /proc/<pid>/cgroup, when its path is exactly a mark's:
@@ -156,18 +181,28 @@ pub fn account_name(uid: u32) -> String {
 /// with `other` root acting for somebody else. `command` is as an administrator types it about
 /// their own account.
 pub fn next_step(purpose: &str, command: &str, uid: u32, other: bool) -> String {
-    let sudo = command.starts_with("sudo ");
+    let command = &system::typed(command);
+    if system::is_container() {
+        // One account, whose root is the person outside.
+        return format!("{purpose}: {command}");
+    }
+    let sudo = command.starts_with("sudo ") || command.starts_with("doas ");
     if !other && (!sudo || is_admin(uid)) {
         return format!("{purpose}: {command}");
     }
     let mut named = if sudo { command.to_owned() } else { format!("sudo {command}") };
-    if command.starts_with("sudo recmcp ") {
+    if command.contains(" recmcp ") {
         named += &format!(" --account {}", account_name(uid));
-    } else if !command.starts_with("sudo journalctl ") {
+    } else if !command.starts_with("sudo journalctl ") && !command.starts_with("sudo grep ") {
         named += &format!(" --user {}", account_name(uid));
     }
     let who = if other { "" } else { ", an administrator runs" };
     format!("{purpose}{who}: {named}")
+}
+
+/// The groups of the account.
+pub fn groups(account: &Account) -> Option<Vec<libc::gid_t>> {
+    groups_of(&account.name, account.group)
 }
 
 /// Every group of the account `name`, whose primary group is `primary`.

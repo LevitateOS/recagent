@@ -1,11 +1,12 @@
-//! `recagent list`: the AIs that run now, as systemd has them, with what the record says of
+//! `recagent list`: the AIs that run now, as the system has them, with what the record says of
 //! their start.
 
 use std::ffi::CStr;
 use std::io;
 
 use crate::launch::May;
-use crate::mark::{account_name, ai_owner, unit_owner, LOOK_SLICE};
+use crate::mark::{account_name, ai_owner, control_group, unit_owner, LOOK_SLICE};
+use crate::system::has_systemd;
 use crate::systemd::{is_running, property, show};
 use crate::{power, record};
 
@@ -63,33 +64,55 @@ pub fn list(uid: u32, everybody: bool, json: bool) -> io::Result<String> {
 }
 
 fn running(uid: Option<u32>) -> io::Result<Vec<Mark>> {
-    let whose = uid.map_or_else(|| "*".to_owned(), |uid| format!("{uid}-*"));
-    let patterns = ["agent", "look"].map(|kind| format!("{kind}-{whose}.service"));
-    let units = show("Id,Slice,ActiveState,ActiveEnterTimestamp", &patterns)?;
-    // Without the record there is still what systemd says.
+    // Without the record there is still what the system says.
     let boot = record::boot()?;
     let starts = record::starts().unwrap_or_default();
+    let units = if has_systemd() { units_of_systemd(uid)? } else { groups(uid) };
     let mut marks: Vec<Mark> = units
-        .iter()
-        .filter(|unit| matches!(property(unit, "Slice"), "agent.slice" | LOOK_SLICE) && is_running(unit))
-        .filter_map(|unit| {
-            let name = property(unit, "Id");
-            let uid = ai_owner(name)?;
+        .into_iter()
+        .filter_map(|(name, entered)| {
+            let uid = ai_owner(&name)?;
             let start = starts.iter().rfind(|start| start.unit == name && start.boot == boot);
-            let entered = property(unit, "ActiveEnterTimestamp").strip_prefix('@').and_then(|time| time.parse().ok());
             Some(Mark {
-                unit: name.to_owned(),
                 uid,
                 account: account_name(uid),
                 program: start.map(|start| start.program.clone()),
                 since: entered.or(start.map(|start| start.time)),
                 rule: start.and_then(|start| start.rule.clone()),
-                may: if unit_owner(name).is_some() { May::Fix } else { May::Look },
+                may: if unit_owner(&name).is_some() { May::Fix } else { May::Look },
+                unit: name,
             })
         })
         .collect();
     marks.sort_by_key(|mark| mark.since);
     Ok(marks)
+}
+
+/// The units that run, each with the time it started.
+fn units_of_systemd(uid: Option<u32>) -> io::Result<Vec<(String, Option<u64>)>> {
+    let whose = uid.map_or_else(|| "*".to_owned(), |uid| format!("{uid}-*"));
+    let patterns = ["agent", "look"].map(|kind| format!("{kind}-{whose}.service"));
+    let units = show("Id,Slice,ActiveState,ActiveEnterTimestamp", &patterns)?;
+    Ok(units
+        .iter()
+        .filter(|unit| matches!(property(unit, "Slice"), "agent.slice" | LOOK_SLICE) && is_running(unit))
+        .map(|unit| {
+            let entered = property(unit, "ActiveEnterTimestamp").strip_prefix('@').and_then(|time| time.parse().ok());
+            (property(unit, "Id").to_owned(), entered)
+        })
+        .collect())
+}
+
+/// Without systemd: the control groups that have a process.
+fn groups(uid: Option<u32>) -> Vec<(String, Option<u64>)> {
+    let folders = ["agent.slice", LOOK_SLICE].map(|slice| std::fs::read_dir(format!("/sys/fs/cgroup/{slice}")));
+    let names = folders.into_iter().flatten().flatten().flatten().filter_map(|folder| folder.file_name().into_string().ok());
+    let runs = |name: &str| {
+        let events = std::fs::read_to_string(control_group(name).join("cgroup.events")).unwrap_or_default();
+        events.lines().any(|line| line == "populated 1")
+    };
+    let own = |name: &str| ai_owner(name).is_some_and(|owner| uid.is_none_or(|uid| uid == owner));
+    names.filter(|name| own(name) && runs(name)).map(|name| (name, None)).collect()
 }
 
 /// A program's name as text for a terminal: whoever started it chose the name.

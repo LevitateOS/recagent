@@ -7,6 +7,8 @@ case $- in
         recagent_which=--starts
         case $0 in -*) recagent_which= ;; esac
         ! shopt -q login_shell 2>/dev/null || recagent_which=
+        # A plain sh reads this at a login and never otherwise.
+        [ -n "${BASH_VERSION-}${ZSH_VERSION-}${KSH_VERSION-}" ] || recagent_which=
         if [ -x /usr/bin/recagent ] && [ -d /var/lib/recagent ]; then
             /usr/bin/recagent notice $recagent_which 2>/dev/null || :
         fi

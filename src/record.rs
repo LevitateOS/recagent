@@ -32,7 +32,14 @@ pub struct Start {
 }
 
 pub fn boot() -> io::Result<String> {
-    Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_owned())
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_owned();
+    if !crate::system::is_container() {
+        return Ok(boot);
+    }
+    // That is the computer's. A container starts more often, and its marks count from 1 then.
+    let first = fs::read_to_string("/proc/1/stat")?;
+    let since = first.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(19));
+    Ok(format!("{boot}-{}", since.ok_or(io::ErrorKind::InvalidData)?))
 }
 
 /// The starts on record, the oldest first.

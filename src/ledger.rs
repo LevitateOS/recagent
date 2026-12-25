@@ -7,6 +7,8 @@
 //! the stop closes it then. Nothing here comes from the caller but which mark it is in, by the
 //! kernel.
 //!
+//! Without systemd these are the services of OpenRC (`crate::openrc`).
+//!
 //! It goes by time, so it also counts what somebody else started while a sudo of the AI was
 //! open, and it misses what a unit of the AI's starts later by itself. Root in a mark can change
 //! the ledger. It is for stopping an AI that hides nothing.
@@ -19,6 +21,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::mark::ai_owner;
+use crate::openrc;
+use crate::system::has_systemd;
 use crate::systemd::{is_running, property, show, systemctl, QUESTION};
 
 /// What there was at the open of each sudo, `<uid>-<pid>-<start time>`.
@@ -47,6 +51,9 @@ struct System {
 }
 
 fn look() -> io::Result<System> {
+    if !has_systemd() {
+        return Ok(System { running: openrc::running(), files: openrc::files() });
+    }
     let kinds = format!("--type={}", KINDS.join(","));
     let (good, text) = systemctl(&["list-units", "--plain", "--no-legend", "--no-pager", "--full", &kinds], QUESTION)?;
     if !good {
@@ -62,6 +69,9 @@ fn look() -> io::Result<System> {
 }
 
 fn files() -> BTreeSet<String> {
+    if !has_systemd() {
+        return openrc::files();
+    }
     let mut found = BTreeSet::new();
     let entries = |folder: &str| fs::read_dir(folder).into_iter().flatten().flatten();
     for place in PLACES {
@@ -82,6 +92,9 @@ fn files() -> BTreeSet<String> {
 /// Whether `name` can be a unit's of one of [`KINDS`]. Root passes these names on, so nothing
 /// that systemctl reads as an option or a pattern is one.
 fn is_unit(name: &str) -> bool {
+    if !has_systemd() {
+        return openrc::is_name(name);
+    }
     !name.starts_with('-')
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b":-_.\\@".contains(&byte))
         && name.rsplit_once('.').is_some_and(|(stem, kind)| !stem.is_empty() && KINDS.contains(&kind))
@@ -96,7 +109,8 @@ fn unit_of(path: &str) -> &str {
 fn own_unit() -> Option<String> {
     let cgroups = fs::read_to_string("/proc/self/cgroup").ok()?;
     let path = cgroups.lines().find_map(|line| line.strip_prefix("0::"))?;
-    Some(unit_of(path).to_owned())
+    let group = unit_of(path);
+    Some(group.strip_prefix("openrc.").unwrap_or(group).to_owned())
 }
 
 // ---------------------------------------------------------------- the sudos of a mark
@@ -176,7 +190,7 @@ fn settle(uid: u32, now: &System, ends: impl Fn(&str) -> bool) -> io::Result<()>
         filed.extend(new.filter(|&unit| !then.running.contains(unit) || started.contains(unit) || known.contains(unit)).map(str::to_owned));
     }
     // A timer's service runs later, when nobody looks.
-    let starters: Vec<String> = units.iter().filter(|unit| !unit.ends_with(".service") && !unit.ends_with(".scope")).cloned().collect();
+    let starters: Vec<String> = units.iter().filter(|unit| has_systemd() && !unit.ends_with(".service") && !unit.ends_with(".scope")).cloned().collect();
     for unit in show("Triggers", &starters).unwrap_or_default() {
         units.extend(property(&unit, "Triggers").split_whitespace().filter(|unit| is_unit(unit)).map(str::to_owned));
     }
@@ -264,8 +278,36 @@ pub fn stop(uid: u32) -> Stopped {
     let (started, filed) = (ledger(STARTED), ledger(FILED));
     // A template stands for the units made from it.
     let names: Vec<String> = started.union(&filed).map(|unit| unit.replace("@.", "@*.")).collect();
+    if has_systemd() {
+        stop_units(&names, &filed, &mut stopped);
+    } else {
+        (stopped.units, stopped.left) = openrc::stop(&names, &filed, PATIENCE);
+    }
 
-    let running = |errors: &mut Vec<String>| match show("Id,LoadState,ActiveState,UnitFileState,FragmentPath,Slice,BindsTo", &names) {
+    let files = files();
+    let enabled = files.iter().filter(|path| {
+        !path.starts_with("/run/")
+            && (path.starts_with(openrc::RUNLEVELS) || path.trim_start_matches('/').split('/').any(|part| part.ends_with(".wants") || part.ends_with(".requires")))
+    });
+    let again: BTreeSet<&str> = enabled.map(|path| unit_of(path)).filter(|unit| filed.contains(*unit)).collect();
+    stopped.again = again.into_iter().map(str::to_owned).collect();
+
+    // An enabled unit is back after a restart, so what has a file stays on the ledger.
+    let there: BTreeSet<&str> = files.iter().map(|path| unit_of(path)).collect();
+    let kept = filed.iter().filter(|unit| there.contains(unit.as_str())).collect();
+    let left = started.iter().filter(|unit| stopped.left.contains(unit)).collect();
+    if stopped.errors.is_empty() {
+        for (place, units) in [(FILED, kept), (STARTED, left)] {
+            if let Err(error) = replace(place, uid, &units) {
+                stopped.errors.push(format!("the ledger {place}/{uid} could not be written ({error})"));
+            }
+        }
+    }
+    stopped
+}
+
+fn stop_units(names: &[String], filed: &BTreeSet<String>, stopped: &mut Stopped) {
+    let running = |errors: &mut Vec<String>| match show("Id,LoadState,ActiveState,UnitFileState,FragmentPath,Slice,BindsTo", names) {
         Ok(units) => units,
         Err(error) => {
             errors.push(format!("systemd did not say what runs ({error})"));
@@ -275,7 +317,7 @@ pub fn stop(uid: u32) -> Stopped {
     let own = own_unit();
     let units: Vec<_> = running(&mut stopped.errors)
         .into_iter()
-        .filter(|unit| property(unit, "LoadState") != "not-found" && own.as_deref() != Some(property(unit, "Id")) && !is_the_systems(unit, &filed))
+        .filter(|unit| property(unit, "LoadState") != "not-found" && own.as_deref() != Some(property(unit, "Id")) && !is_the_systems(unit, filed))
         .collect();
     let ids: Vec<&str> = units.iter().map(|unit| property(unit, "Id")).filter(|id| is_unit(id)).collect();
     let ran: Vec<&str> = units.iter().filter(|unit| is_running(unit)).map(|unit| property(unit, "Id")).collect();
@@ -295,24 +337,6 @@ pub fn stop(uid: u32) -> Stopped {
         }
         stopped.units = ran.iter().filter(|id| !stopped.left.iter().any(|left| left == *id)).map(|&id| id.to_owned()).collect();
     }
-
-    let files = files();
-    let enabled = files.iter().filter(|path| !path.starts_with("/run/") && path.trim_start_matches('/').split('/').any(|part| part.ends_with(".wants") || part.ends_with(".requires")));
-    let again: BTreeSet<&str> = enabled.map(|path| unit_of(path)).filter(|unit| filed.contains(*unit)).collect();
-    stopped.again = again.into_iter().map(str::to_owned).collect();
-
-    // An enabled unit is back after a restart, so what has a file stays on the ledger.
-    let there: BTreeSet<&str> = files.iter().map(|path| unit_of(path)).collect();
-    let kept = filed.iter().filter(|unit| there.contains(unit.as_str())).collect();
-    let left = started.iter().filter(|unit| stopped.left.contains(unit)).collect();
-    if stopped.errors.is_empty() {
-        for (place, units) in [(FILED, kept), (STARTED, left)] {
-            if let Err(error) = replace(place, uid, &units) {
-                stopped.errors.push(format!("the ledger {place}/{uid} could not be written ({error})"));
-            }
-        }
-    }
-    stopped
 }
 
 /// Whether the unit is no AI's though it came while one had a sudo open: a login session and

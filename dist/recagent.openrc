@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+# Installed as /etc/init.d/recagent and enabled in the default runlevel of every
+# AcornOS system. It listens for `recagent run`, `stop` and `rules`, and starts
+# the same programs for them that systemd's sockets start on LevitateOS and
+# EmberOS (docs/ai-accounts.md, section 15). It makes its folders itself. The
+# AIs that run end with it.
+description="Start and stop people's AIs"
+
+supervisor=supervise-daemon
+command="/usr/libexec/recagent/recagent-launcher"
+command_args="--serve"
+pidfile="/run/recagent.pid"
+output_logger="logger -t recagent -p daemon.info"
+error_logger="logger -t recagent -p daemon.info"
+respawn_delay=5
+# No start is refused for good.
+respawn_max=0
+# The AIs get ten seconds to end.
+retry="TERM/20/KILL/5"
+
+depend() {
+	need cgroups localmount
+	use logger
+	after bootmisc
+}
