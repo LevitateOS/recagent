@@ -12,10 +12,10 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::list::plain;
-use crate::mark::{ai_owner, control_group, mark_owner, LOOK_SLICE};
+use crate::mark::{ai_owner, control_group, mark_owner, next_step, LOOK_SLICE};
 use crate::system::has_systemd;
 use crate::systemd::systemctl;
 use crate::{ledger, power, record, wire};
@@ -29,6 +29,8 @@ const ENDING: Duration = Duration::from_secs(15);
 const SETTLING: Duration = Duration::from_secs(5);
 /// Where sudo-rs remembers who gave a password.
 const SUDO_RECORDS: &str = "/run/sudo-rs/ts";
+/// What `recmcp allow` gave: a file for each account.
+const GRANTS: &str = "/var/lib/recmcp/grants";
 
 /// Answers one connection to [`wire::STOP_SOCKET`].
 pub fn serve(client: &UnixStream) {
@@ -88,8 +90,9 @@ fn stop(uid: u32, other: bool) -> (bool, String) {
 
     let whose = power::whose_ai(uid, other);
     let mut text = if wrong.is_empty() && left.left.is_empty() { format!("{whose} is stopped.") } else { format!("{whose} is not stopped completely.") };
+    let allowed = recmcp_allows(uid);
     if marks.is_empty() && left.units.is_empty() {
-        text += " Nothing of it was running.";
+        text += if allowed { " Nothing started with recagent was running." } else { " Nothing of it was running." };
     }
     let mut say = |what: &str, names: &[String]| {
         if !names.is_empty() {
@@ -109,8 +112,22 @@ fn stop(uid: u32, other: bool) -> (bool, String) {
         };
         text += &format!("\nTo keep them off: {off}");
     }
+    if allowed {
+        // A grant of recmcp's is not the stop's to take: it is the person's, and so is ending it.
+        let end = next_step("To end that", "sudo recmcp allow none", uid, other);
+        text += &format!("\nrecmcp still lets this account's programs change the system. {end}");
+    }
     text += &format!("\n{}", power::turn_on_again(uid, other));
     (wrong.is_empty() && left.left.is_empty(), text)
+}
+
+/// Whether a grant of recmcp's for `uid` is there and its time is not over.
+fn recmcp_allows(uid: u32) -> bool {
+    let text = fs::read(format!("{GRANTS}/{uid}.json")).ok();
+    let grant: Option<serde_json::Value> = text.and_then(|text| serde_json::from_slice(&text).ok());
+    // A null `until` is until it is removed.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    grant.is_some_and(|grant| grant.get("until").is_some_and(|until| until.is_null() || until.as_u64().is_some_and(|until| until > now)))
 }
 
 /// Ends the marks of `uid` and its AIs that may only look, and says which there were.

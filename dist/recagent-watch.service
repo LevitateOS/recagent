@@ -5,7 +5,9 @@
 [Unit]
 Description=Watcher of the rules that start people's AIs
 Requires=recagent-rules.socket
-After=recagent-rules.socket
+# An AI that starts before the network is there may not reach its model.
+Wants=network-online.target
+After=recagent-rules.socket network-online.target
 # No start is refused for good: what `Restart=` does not wait for, this does.
 StartLimitIntervalSec=0
 

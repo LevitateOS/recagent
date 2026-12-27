@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::{env, fs};
+use std::time::Duration;
+use std::{env, fs, thread};
 
 use crate::list::{local, plain};
 use crate::mark::in_own_mark;
@@ -110,16 +111,19 @@ fn memory() -> io::Result<PathBuf> {
 fn notify(lines: &str, stays: bool) -> io::Result<()> {
     // Its text may be read as markup.
     let text = lines.trim_end().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let status = Command::new("notify-send")
-        .args(["--app-name=recagent", "--icon=dialog-information"])
-        .args(stays.then_some("--expire-time=0"))
-        .args(["--", "Your AI", &text])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other("notify-send failed"))
+    // At a login the desktop may not show notices yet. The alarm ends the tries.
+    loop {
+        let status = Command::new("notify-send")
+            .args(["--app-name=recagent", "--icon=dialog-information"])
+            .args(stays.then_some("--expire-time=0"))
+            .args(["--", "Your AI", &text])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if status.success() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(500));
     }
 }

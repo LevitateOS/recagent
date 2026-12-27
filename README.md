@@ -96,6 +96,11 @@ A mark that is being started does not get by: `recagent-start` looks whether the
 AI is off when its unit is there, so either it sees that, or its unit was there
 for step 2.
 
+The stop leaves what `recmcp allow` gave: recmcp still lets a program of the
+account that was started without recagent change the system. Where such a grant
+has not ended, the answer says so and names `sudo recmcp allow none` (`doas` on
+AcornOS).
+
 While it is off the launcher refuses and `recagent-check auth` says no.
 `sudo recagent resume` turns it on again. An administrator does both for another
 account with `--user NAME`. A command that recagent names is one its reader can
@@ -178,8 +183,12 @@ of recagent wakes nobody.
   over a restart. A rule at its limit says until when it rests, once in 24 hours.
 - What was so already when the watcher starts wakes a rule once in a boot. In the
   boot in which the rule was made, what was so before it does not wake it; for a
-  release or a disk, whose time is that of the look, that is everything the
-  watcher finds already there.
+  release or a disk, and on AcornOS for a failed service, whose time is that of
+  the look, that is everything the watcher finds already there.
+- Events wake a rule once the network is up: `recagent-watch.service` waits for
+  `network-online.target`, so a `recagent rules` in the first seconds of a boot
+  waits too. On AcornOS the watcher notices events from its start, and acts on them
+  once there is a default route, or two minutes after the computer started.
 - Before a start, after its end, and for a new rule the person gets a message through
   `recmcp tell`. No start, record or other rule waits for it; the message of the
   end is sent after that of the start.
@@ -254,7 +263,8 @@ since they last saw it. Nothing when there is neither.
 `/etc/profile.d/recagent-notice.sh` runs it in interactive shells, with `--starts`,
 which leaves the stop out, in those that are no login shell, and `/etc/xdg/autostart/recagent-notice.desktop` with
 `--desktop`, through `notify-send`, where that is installed; a notification that
-says the stop stays until it is closed. It gives up after two
+says the stop stays until it is closed. On the desktop a `notify-send`
+that fails is tried again every half second. It gives up after two
 seconds (30 on the desktop). What was shown is in
 `~/.local/state/recagent/seen`, so the person's own programs can hide it.
 

@@ -162,9 +162,10 @@ impl Watcher {
                 let filter = rule.service.as_ref().or(rule.mount.as_ref());
                 let wakes = rule.event == event.kind && filter.is_none_or(|filter| Some(filter) == event.subject.as_ref());
                 // What was so already is news once in a boot, and none in the boot of a rule
-                // made after it. The time of a release or a disk is that of the look, so it
-                // says nothing about which was first.
-                let looked = matches!(event.kind, Kind::ReleaseAvailable | Kind::DiskNearlyFull);
+                // made after it. The time of a release or a disk, and without systemd of a
+                // failed service, is that of the look, so it says nothing about which was first.
+                let looked = matches!(event.kind, Kind::ReleaseAvailable | Kind::DiskNearlyFull)
+                    || (event.kind == Kind::ServiceFailed && !system::has_systemd());
                 let before = event.at < *added || (looked && *made_in == self.boot);
                 let known = event.held && (before || (*boot == self.boot && seen.contains(&event.key)));
                 if !wakes || known || self.running.get(&uid) == Some(&rule.name) {
@@ -737,6 +738,9 @@ fn listen(to: &Sender<News>) {
             // Its end is the end of the command, so it is held until then.
             let _input = child.stdin.take();
             let mut lines = BufReader::new(child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?);
+            // It runs already: OpenRC forgets what failed once the computer has started. The pipe
+            // holds what it tells meanwhile.
+            wait_for_network();
             loop {
                 let mut line = Vec::new();
                 let long = 64 << 10;
@@ -754,6 +758,34 @@ fn listen(to: &Sender<News>) {
         eprintln!("`recmcp events` ended, so nothing is heard of events for a minute: {ended:?}");
         thread::sleep(AGAIN);
     }
+}
+
+/// OpenRC does not hold the watcher back until the network is there, as recagent-watch.service
+/// does, and an AI that starts before it may not reach its model. So in the first two minutes of
+/// the computer no event is passed on while there is no default route.
+fn wait_for_network() {
+    let starting = || {
+        let up = std::fs::read_to_string("/proc/uptime").ok();
+        up.and_then(|up| up.split('.').next()?.parse::<u64>().ok()).is_some_and(|seconds| seconds < 120)
+    };
+    while system::system() == system::System::Openrc && starting() && !has_route() {
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn has_route() -> bool {
+    let table = |name: &str| std::fs::read_to_string(name).unwrap_or_default();
+    // Destination and mask of all zeros.
+    let v4 = table("/proc/net/route").lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields.get(1) == Some(&"00000000") && fields.get(7) == Some(&"00000000")
+    });
+    // Destination and prefix length of all zeros. Without a network the kernel has one on lo.
+    let v6 = table("/proc/net/ipv6_route").lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields.first().is_some_and(|to| to.bytes().all(|digit| digit == b'0')) && fields.get(1) == Some(&"00") && fields.last() != Some(&"lo")
+    });
+    v4 || v6
 }
 
 // ---------------------------------------------------------------- the socket
