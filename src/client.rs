@@ -2,7 +2,7 @@
 //! program in a mark, and until it ends stands between the person's terminal and the one the
 //! program got. `list`, `stop`, `resume` and `notice` are for seeing and stopping what runs.
 
-use std::ffi::{c_char, c_int, CStr, CString, OsString};
+use std::ffi::{c_char, c_int, CStr, CString, OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -16,7 +16,7 @@ use recagent::wire::{self, checked, is_terminal, Request};
 use recagent::events::{Kind, KINDS};
 use recagent::launch::{self, May};
 use recagent::rules::{self, Ask, Do, Rule, Said, Shown};
-use recagent::{agents, list, notice, power, system, unit};
+use recagent::{agents, list, notice, power, serve, system, unit};
 
 const HELP: &str = "\
 Usage: recagent run PROGRAM [ARGUMENT...]
@@ -25,10 +25,11 @@ Usage: recagent run PROGRAM [ARGUMENT...]
        sudo recagent resume
        recagent rules ...
 
-run     Starts PROGRAM as your AI: sudo inside it asks for no password. It runs
-        as you, in this folder and with this environment, on a terminal of its
-        own. It and everything it started end when it ends, or when this command
-        does. Only an administrator's AI can be started so.
+run     Starts PROGRAM as your AI: sudo inside it asks for no password. Your
+        password is asked once at each start, so start it from a terminal. It
+        runs as you, in this folder and with this environment, on a terminal of
+        its own. It and everything it started end when it ends, or when this
+        command does. Only an administrator's AI can be started so.
 list    Your AIs that run now. --all: everybody's.
 stop    Ends all of them at once, and the services and timers they started with
         sudo. None can be started until you turn it on again. It asks for no
@@ -134,7 +135,8 @@ fn help(text: &str) -> String {
         "{text}
 This is a container. From outside put `podman exec -it acornoci` before each
 command: you are its administrator then, and need no password. `run` starts the
-program as the account acorn. `recagent serve` is the container's own command.
+program as the account acorn, and asks for no password. `recagent serve` is the
+container's own command.
 "
     )
 }
@@ -548,10 +550,6 @@ fn run(program: &[OsString]) -> ExitCode {
     let Some(message) = request.encode(terminals, umask, rows, columns) else {
         return fail("the arguments and the environment are too large together (4 MiB at most).");
     };
-    let signals = match signals() {
-        Ok(signals) => signals,
-        Err(error) => return fail(&format!("the signals could not be set up ({error}).")),
-    };
 
     let socket = match UnixStream::connect(wire::SOCKET) {
         Ok(socket) => socket,
@@ -568,7 +566,27 @@ fn run(program: &[OsString]) -> ExitCode {
     // The launcher may refuse before it has read everything; its answer says why.
     let _ = wire::send(&socket, &message, &streams);
     drop(message);
-    let master = match wire::read_frame(&socket) {
+    let mut answer = wire::read_frame(&socket);
+    let token = match &answer {
+        Ok((wire::ASK, token, _)) => Some(token.clone()),
+        _ => None,
+    };
+    if let Some(token) = &token {
+        if let Err(why) = ask_password(&program[0], token) {
+            return fail(&why);
+        }
+    }
+    // Not before the password: a blocked Ctrl-C would not end the question for it.
+    let signals = match signals() {
+        Ok(signals) => signals,
+        Err(error) => return fail(&format!("the signals could not be set up ({error}).")),
+    };
+    if token.is_some() {
+        // A launcher that stopped waiting says why in its answer.
+        let _ = wire::send(&socket, b"y", &[]);
+        answer = wire::read_frame(&socket);
+    }
+    let master = match answer {
         Ok((wire::STARTED, note, master)) => {
             if !note.is_empty() {
                 say(&String::from_utf8_lossy(&note));
@@ -594,6 +612,25 @@ fn run(program: &[OsString]) -> ExitCode {
             say(&format!("the connection to the launcher broke ({error}), and the program is stopped."));
             ExitCode::from(NOT_STARTED)
         }
+    }
+}
+
+/// Has the person give their password to sudo, which then notes for the launcher that they
+/// did. With a command `-k` makes sudo pass over a password it remembers. It asks on the
+/// terminal itself.
+fn ask_password(program: &OsStr, token: &[u8]) -> Result<(), String> {
+    let token = std::str::from_utf8(token).ok().filter(|token| wire::is_token(token));
+    let Some(token) = token else { return Err("the launcher did not ask in a way this command understands, so nothing was started.".to_owned()) };
+    say(&format!("this starts {} as your AI. It then has root without asking again.", list::plain(&program.to_string_lossy())));
+    let asked = Command::new("/usr/bin/sudo")
+        .args(["-k", "--", serve::LAUNCHER, "--yes", token])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status();
+    if asked.is_ok_and(|status| status.success()) {
+        Ok(())
+    } else {
+        Err("not started: the password was not given. Without a terminal it cannot be asked for, so start it from a terminal.".to_owned())
     }
 }
 
@@ -740,6 +777,8 @@ fn relay(socket: &UnixStream, signals: &File, mut master: Option<File>, mut term
         if let Some(terminal) = terminal.as_mut() {
             terminal.take();
         }
+        // The person's terminal may have another size than before the password.
+        resize(Some(master), terminal.as_deref());
     }
     let mut typed: Vec<u8> = Vec::new();
     loop {

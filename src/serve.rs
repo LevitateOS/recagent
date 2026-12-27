@@ -17,7 +17,7 @@ use crate::unit::{blocked, can_have_groups, end_with, keep};
 use crate::wire::{self, checked};
 use crate::{rules, system};
 
-const LAUNCHER: &str = "/usr/libexec/recagent/recagent-launcher";
+pub const LAUNCHER: &str = "/usr/libexec/recagent/recagent-launcher";
 /// The folders that `dist/recagent.conf` describes for systemd.
 const FOLDERS: [(&str, u32); 8] = [
     ("/run/recagent", 0o755),

@@ -4,13 +4,18 @@
 //! connection to recagent-stop.socket the argument is `--stop` (`recagent::stop`), and for
 //! recagent-watch.service, which starts agents on events, `--watch` (`recagent::watch`).
 //!
+//! Before a start the person's password is asked for. The client has sudo run `--yes TOKEN`,
+//! which leaves a file of root's; without that file nothing is started, whatever the client
+//! says. In a container nothing asks.
+//!
 //! Everything it decides on comes from the kernel, not from the request. The request goes to
 //! the starter unread, but for the program's name and the number of arguments in the record.
 //! Every error is a no.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -22,6 +27,8 @@ use recagent::{power, serve, stop, system, unit, watch};
 
 /// How long a client may take to send its request, and to take an answer.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How long the person has to give their password.
+const ASKED: Duration = Duration::from_secs(600);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -30,6 +37,7 @@ fn main() -> ExitCode {
         ["--serve"] => return serve::main(),
         ["--unit", ..] => return unit::main(&args[1..]),
         ["--watch-on", socket] => return watch::main(socket.parse().ok()),
+        ["--yes", token] => return yes(token),
         _ => {}
     }
     let [own_unit] = &args[..] else {
@@ -76,6 +84,10 @@ fn answer(client: &UnixStream, own_unit: &str) -> Answer<u8> {
         return no(why);
     }
     let (header, request, message, streams) = receive(client)?;
+    // A container's account has no password; who runs an `exec` there is its administrator.
+    if !system::is_container() {
+        ask(client)?;
+    }
     let order = Order {
         uid: caller.uid,
         may: May::Fix,
@@ -140,6 +152,51 @@ fn run(client: &UnixStream, mut systemd_run: Command, unit: &str, changed: &[&st
     // Held until now, so that the master never reads as ended while the mark lives.
     drop(slave);
     Ok(())
+}
+
+// ---------------------------------------------------------------- the password
+
+/// Where `--yes` says that the password was given for the start that asked with `token`.
+fn yes_file(token: &str) -> String {
+    format!("/run/recagent/yes-{token}")
+}
+
+/// Has the client ask the person for their password, and waits for it. The byte the client
+/// sends says only that it is done: the yes is root's file.
+fn ask(client: &UnixStream) -> Answer<()> {
+    let mut random = [0; 16];
+    let read = File::open("/dev/urandom").and_then(|mut source| source.read_exact(&mut random));
+    because(read, "The launcher could not make a number to ask for the password with")?;
+    let token = format!("{:032x}", u128::from_ne_bytes(random));
+    // `run` takes the time limit away again.
+    let done = wire::send(client, &wire::frame(wire::ASK, token.as_bytes()), &[])
+        .and_then(|()| client.set_read_timeout(Some(ASKED)))
+        .and_then(|()| (&*client).read_exact(&mut [0]));
+    let file = yes_file(&token);
+    let said = fs::symlink_metadata(&file);
+    // Good for this one start, and gone however it ends.
+    let _ = fs::remove_file(&file);
+    match (done, said) {
+        (Ok(()), Ok(said)) if said.is_file() && said.uid() == 0 => Ok(()),
+        _ => no("It was not started: the password was not given."),
+    }
+}
+
+/// `--yes TOKEN`, which the client has sudo run, and sudo asks for the password first. Only
+/// root can write what [`ask`] looks for.
+fn yes(token: &str) -> ExitCode {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } != 0 || !wire::is_token(token) {
+        eprintln!("recagent-launcher --yes is for `recagent run`, which runs it through sudo.");
+        return ExitCode::FAILURE;
+    }
+    match OpenOptions::new().write(true).create_new(true).mode(0o600).open(yes_file(token)) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("recagent: the password could not be noted for the launcher ({error}).");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 // ---------------------------------------------------------------- the caller

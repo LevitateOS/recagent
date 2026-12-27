@@ -4,6 +4,9 @@ The person's AI and root (`docs/ai-accounts.md`), on LevitateOS, EmberOS, AcornO
 and in the container AcornOCI. This page describes the systems with systemd; "Without
 systemd" says what differs on the other two.
 
+`recagent run` asks for the person's password once at each start; inside the AI
+nothing is asked.
+
 A mark is the control group `/agent.slice/agent-<uid>-<n>.service`, seen from
 the first cgroup and user namespaces. root's launcher makes it, and sudo asks no
 password inside it.
@@ -11,11 +14,22 @@ password inside it.
 | Program | Who runs it | What it does |
 |---|---|---|
 | `/usr/bin/recagent` | the person | `recagent run PROGRAM [ARGUMENT...]` starts a program in a mark; `list`, `stop`, `resume`, `notice` and `rules` |
-| `/usr/libexec/recagent/recagent-launcher` | systemd, as root, for each connection | decides, records, starts the unit; with `--stop` it is the stop switch, and with `--watch` the watcher of the rules |
+| `/usr/libexec/recagent/recagent-launcher` | systemd, as root, for each connection | decides, records, starts the unit; with `--stop` it is the stop switch, and with `--watch` the watcher of the rules. With `--yes`, run through sudo by `recagent run`, it notes that the password was given |
 | `/usr/libexec/recagent/recagent-start` | systemd, in the mark | as the person: becomes the program, with `--look` behind the walls below; as root, `--ended`: notes how it ended |
 | `/usr/libexec/recagent/recagent-check` | sudo's PAM stack | says whether the caller is in a mark, and notes what a sudo in one leaves behind |
 
 ## recagent run
+
+The launcher starts nothing before the person has given their password. It checks
+the caller and the request, then sends the client a number of 32 hex digits. The
+client says which program it starts and runs `sudo -k -- recagent-launcher --yes
+NUMBER`, so sudo asks on the terminal, also when it remembers a password. That
+leaves `/run/recagent/yes-NUMBER`, which only root can write. The client then
+sends one byte, and the launcher starts the program only when the file is there
+and is root's; it removes it. It waits 10 minutes. Without a terminal the
+password cannot be asked for, and nothing starts. Inside a mark, in a container
+and for a rule nothing is asked. An account that sudoers lets use sudo without a
+password is not asked either.
 
 The program runs as the person, with their groups and `agentmark`, and with the
 arguments, environment, folder and umask of the caller. It has a session of its
@@ -34,13 +48,14 @@ The launcher refuses, each with a sentence that says what to do: root; an
 account outside `wheel`; an account whose AI is stopped, or where that cannot be
 read; a caller with `no_new_privs`, without the full
 capability bounding set, or in a user, pid, mount or cgroup namespace of its own;
-a caller in a mark; `ptrace_scope` 0; a request that is not whole within 5
+a caller in a mark; `ptrace_scope` 0; a start without the password; a request that is not whole within 5
 seconds, is over 4 MiB, or sends a terminal along; a start it cannot record. An
 error in any of these checks is a refusal too. One account can have 64 running.
 
 | File | |
 |---|---|
 | `/run/recagent/launcher.sock` | the socket, for everybody |
+| `/run/recagent/yes-NUMBER` | root's yes for one start, until the launcher has looked |
 | `/run/recagent/number` | the last mark's number of this boot |
 | `/run/recagent/marks/` | the request on its way to the program, in a pipe that marks alone can open |
 | `/var/lib/recagent/marks` | a line of JSON before each start and one after its end, for `wheel` |
@@ -224,6 +239,9 @@ podman run -d --systemd=always --restart unless-stopped --name acornoci \
     -v acornoci-home:/var/home/acorn ghcr.io/levitateos/acornoci recagent serve
 podman exec -it acornoci recagent run codex
 ```
+
+Nothing asks for a password there: `acorn` has none, and the command comes from
+outside with `podman exec`.
 
 There `ptrace_scope` is the computer's, and nothing asks for it. Where it is 0, another
 program of `acorn` can take over a marked AI and with it root of the container.

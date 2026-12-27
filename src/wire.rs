@@ -28,6 +28,10 @@ const MAGIC: &[u8; 8] = b"recagnt1";
 
 /// The program cannot be started: a sentence.
 pub const REFUSED: u8 = b'R';
+/// Before it is started, the person's password is asked for: the body is a token of
+/// [`is_token`], which the client gives to `sudo recagent-launcher --yes`. It answers with one
+/// byte when that is done.
+pub const ASK: u8 = b'A';
 /// It is being started: a sentence for the person or nothing, and beside it the master of the
 /// new terminal, when there is one.
 pub const STARTED: u8 = b'S';
@@ -109,6 +113,11 @@ impl Request {
         Header::parse(message.first_chunk()?)?;
         Some(message)
     }
+}
+
+/// Whether `text` is a token of [`ASK`]: 16 bytes in lowercase hex.
+pub fn is_token(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// One answer of the launcher, sent with [`send`] so that a descriptor can go beside it.
