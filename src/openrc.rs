@@ -1,18 +1,24 @@
 //! What an account's AI can leave behind without systemd, for `crate::ledger`: services of
 //! OpenRC, and the changes that recmcp was making, whose helper has a control group of its own,
-//! `/recmcp.PID`. A container has neither.
+//! `/recmcp.PID`. A container has neither. And what BusyBox's crond runs as root on AcornOS,
+//! which is no service: the stop names it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::hash::{DefaultHasher, Hasher};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::system::{system, System};
 use crate::systemd::ask;
 
 const STATE: &str = "/run/openrc";
 const SCRIPTS: &str = "/etc/init.d";
 pub const RUNLEVELS: &str = "/etc/runlevels";
 const GROUPS: &str = "/sys/fs/cgroup";
+/// The scripts that root's crontab runs by the clock, in a folder for each period.
+const PERIODIC: &str = "/etc/periodic";
+pub const CRONTAB: &str = "/etc/crontabs/root";
 
 /// Whether `name` can be a service's. Root passes these names on.
 pub fn is_name(name: &str) -> bool {
@@ -50,6 +56,24 @@ pub fn files() -> BTreeSet<String> {
         names(&level).into_iter().map(move |name| format!("{level}/{name}"))
     });
     scripts.chain(links).collect()
+}
+
+/// The periodic scripts and root's crontab, each with a fingerprint of what it says.
+pub fn jobs() -> BTreeMap<String, String> {
+    if system() != System::Openrc {
+        return BTreeMap::new();
+    }
+    let scripts = names(PERIODIC).into_iter().flat_map(|period| {
+        let period = format!("{PERIODIC}/{period}");
+        names(&period).into_iter().map(move |name| format!("{period}/{name}"))
+    });
+    let files = scripts.chain([CRONTAB.to_owned()]).filter(|path| fs::metadata(path).is_ok_and(|about| about.is_file()));
+    let print = |path: String| {
+        let mut hasher = DefaultHasher::new();
+        hasher.write(&fs::read(&path).ok()?);
+        Some((path, format!("{:x}", hasher.finish())))
+    };
+    files.filter_map(print).collect()
 }
 
 /// Stops those of `names` that run, with what is left of them. The first answer is what was

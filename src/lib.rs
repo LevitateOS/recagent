@@ -1,4 +1,7 @@
 //! The person's AI mark (docs/ai-accounts.md): what its programs have in common.
+//!
+//! docs/ai-accounts.md, here and in the other files, is in the LevitateOS repository:
+//! <https://github.com/LevitateOS/LevitateOS/blob/master/docs/ai-accounts.md>
 
 pub mod agents;
 pub mod events;
@@ -14,6 +17,7 @@ pub mod power;
 pub mod record;
 pub mod rules;
 pub mod serve;
+pub mod settings;
 pub mod stop;
 pub mod system;
 pub mod systemd;

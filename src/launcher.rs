@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use recagent::launch::{self, because, no, Answer, By, May, Order, Refusal, Terminal};
 use recagent::mark::{read_link_as_its_owner, same_namespace, SLICE};
 use recagent::wire::{self, checked, peer, Header, Request, HEADER};
-use recagent::{power, serve, stop, system, unit, watch};
+use recagent::{power, serve, settings, stop, system, unit, watch};
 
 /// How long a client may take to send its request, and to take an answer.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -38,6 +38,7 @@ fn main() -> ExitCode {
         ["--unit", ..] => return unit::main(&args[1..]),
         ["--watch-on", socket] => return watch::main(socket.parse().ok()),
         ["--yes", token] => return yes(token),
+        ["--save-settings"] => return settings::save(),
         _ => {}
     }
     let [own_unit] = &args[..] else {

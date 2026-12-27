@@ -1,11 +1,51 @@
 # recagent
 
-The person's AI and root (`docs/ai-accounts.md`), on LevitateOS, EmberOS, AcornOS
-and in the container AcornOCI. This page describes the systems with systemd; "Without
-systemd" says what differs on the other two.
+Give your AI agent root on your own computer, see what runs, and stop all of it
+with one command.
 
-`recagent run` asks for the person's password once at each start; inside the AI
-nothing is asked.
+```sh
+recagent run claude      # or codex, opencode, any program
+recagent list            # which AIs run now
+recagent stop            # end them all, and the services they started
+sudo recagent resume     # allow them again
+```
+
+Your agent runs as you. `recagent run` asks for your password once, when it
+starts; `sudo` inside it then asks for nothing. Your own terminals keep asking.
+Every start is recorded, and when the agent ends, the programs it started end
+with it. What it started as a service stays until you run `recagent stop`. A
+rule can also start an agent by itself when a service fails, a disk is nearly
+full, a new release is out or the computer fell back to its other root. Only an
+administrator's agent can have root.
+
+An agent with root can do everything you can do with `sudo`. recagent does not
+limit that; it makes it visible and lets you stop it. The stop is for an agent
+that does not hide itself.
+
+recagent is made for [LevitateOS](https://github.com/LevitateOS/LevitateOS),
+EmberOS, AcornOS and the container AcornOCI. It relies on the sudo and PAM
+settings of those systems and is not a program to install on another
+distribution. The design and its reasons are in
+[docs/ai-accounts.md](https://github.com/LevitateOS/LevitateOS/blob/master/docs/ai-accounts.md) of the LevitateOS repository.
+
+## Get and build it
+
+recagent is built inside the LevitateOS repository, with the crates it shares.
+You need Rust 1.93 or newer.
+
+```sh
+git clone --recurse-submodules https://github.com/LevitateOS/LevitateOS.git
+cd LevitateOS
+cargo build --release -p recagent
+```
+
+This makes `recagent`, `recagent-launcher`, `recagent-start` and `recagent-check`
+in `target/release`. The services that go with them are in `dist/`.
+
+## How it works
+
+This describes the systems with systemd. "Without systemd" says what differs on
+AcornOS and in AcornOCI.
 
 A mark is the control group `/agent.slice/agent-<uid>-<n>.service`, seen from
 the first cgroup and user namespaces. root's launcher makes it, and sudo asks no
@@ -37,6 +77,12 @@ own. Where a standard stream of the caller is a terminal it gets a new terminal,
 which the command relays; pipes and files are passed as they are. Everything in
 the mark ends when the program ends, or when the command does. Inside a mark of
 the same account `recagent run` just starts the program.
+
+On a system with two roots recab saves a copy of the settings in `/etc` before an AI with root
+starts, also one that a rule starts (`recab settings save`, under systemd in a unit
+`recagent-settings-*`): both roots share `/etc`. It shares recmcp's rule, so what comes within an
+hour of the last save or change makes no new copy. The start waits two seconds for it at most. While
+recab or Recipe is writing, nothing is saved and the AI starts all the same; the log says so.
 
 | Exit status | |
 |---|---|
@@ -121,7 +167,8 @@ It goes by time, not by who asked systemd:
   long root shell in a mark makes that likely. Login sessions, other AIs, the
   watcher of the rules with what is bound to it, and the release's own units that start by themselves are left alone.
 - What the AI's units start later by themselves is missed, and so are a unit
-  that ran before and got another file, cron and at jobs, and what the AI starts
+  that ran before and got another file, cron and at jobs (AcornOS: see "Without
+  systemd"), and what the AI starts
   without sudo in the person's own service manager (`systemd-run --user`), which
   has no root.
 - Root in a mark can change the ledger and the record, and leave its control
@@ -133,7 +180,7 @@ mark, so it is on the ledger.
 ## recagent rules
 
 A rule starts an agent by itself when something happens, with nobody there
-(`docs/ai-accounts.md`, section 14). `recagent rules --help` has every option.
+([docs/ai-accounts.md](https://github.com/LevitateOS/LevitateOS/blob/master/docs/ai-accounts.md), section 14). `recagent rules --help` has every option.
 
 ```
 sudo recagent rules add web --event service_failed --service nginx --agent claude \
@@ -224,7 +271,7 @@ send it over the network. A model on this computer itself cannot be reached, and
 ## Without systemd
 
 The commands, their words and what they do are the same on AcornOS and in AcornOCI
-(`docs/ai-accounts.md`, section 15).
+([docs/ai-accounts.md](https://github.com/LevitateOS/LevitateOS/blob/master/docs/ai-accounts.md), section 15).
 
 - `recagent-launcher --serve` listens on the three sockets and starts itself for each
   connection, and the watcher while there is something to watch. On AcornOS the OpenRC
@@ -235,6 +282,10 @@ The commands, their words and what they do are the same on AcornOS and in AcornO
   `cgroup.kill`.
 - The ledger has OpenRC's services and recmcp's control groups `/recmcp.PID`. A
   container has neither.
+- On AcornOS it also notes root's crontab and the scripts in `/etc/periodic` that were made or
+  changed while a sudo of a mark was open. The stop names those that are still so under `Still
+  running`, each with the command that removes it, says that the AI is not stopped completely, and
+  removes nothing.
 - `src/walls.rs` makes the walls of `look`. In a container a user namespace and Landlock
   (Linux 6.12 or newer) take the place of the process namespace, and network services in
   the container itself can be reached.
@@ -248,6 +299,8 @@ podman run -d --systemd=always --restart unless-stopped --name acornoci \
     -v acornoci-home:/var/home/acorn ghcr.io/levitateos/acornoci recagent serve
 podman exec -it acornoci recagent run codex
 ```
+
+An AcornOCI release from before recagent, 1.1 included, does not have it.
 
 Nothing asks for a password there: `acorn` has none, and the command comes from
 outside with `podman exec`.
@@ -284,3 +337,8 @@ Every other call and every error is a no (exit 1).
 `agentmark` is a system group without members. `/etc/sudoers.d/agent-mark`
 (`distro/builder/os-recipes/sudo-rs/agent-mark.sudoers`) scopes sudo's settings
 for marked processes to it, so the person's own terminals keep sudo's memory.
+
+## Licence
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at
+your option.

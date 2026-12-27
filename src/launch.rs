@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::mark::{account_name, group_id, is_admin, ptrace_is_limited, LOOK_SLICE, MARK_GROUP};
 use crate::wire::{checked, Header, Request, HANDOVER};
-use crate::{agents, ledger, look, power, record, system, unit};
+use crate::{agents, ledger, look, power, record, settings, system, unit};
 
 pub const START: &str = "/usr/libexec/recagent/recagent-start";
 const HANDED: &str = "The launcher could not hand the request over";
@@ -166,6 +166,10 @@ pub fn start(order: Order, run: impl FnOnce(Command, &str, &[&str], Option<Termi
             1 => systemd_run.stdout(given),
             _ => systemd_run.stderr(given),
         };
+    }
+
+    if may == May::Fix {
+        settings::save_before(&unit);
     }
 
     // The last thing before the start, so that a line without an end is a start.

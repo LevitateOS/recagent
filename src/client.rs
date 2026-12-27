@@ -32,8 +32,9 @@ run     Starts PROGRAM as your AI: sudo inside it asks for no password. Your
         command does. Only an administrator's AI can be started so.
 list    Your AIs that run now. --all: everybody's.
 stop    Ends all of them at once, and the services and timers they started with
-        sudo. None can be started until you turn it on again. It asks for no
-        password.
+        sudo. On AcornOS it names the cron jobs they made or changed with sudo,
+        which stay. None can be started until you turn it on again. It asks for
+        no password.
 resume  Turns it on again.
 rules   What starts an AI by itself when something happens.
         `recagent rules --help` says more.

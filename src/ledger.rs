@@ -7,13 +7,14 @@
 //! the stop closes it then. Nothing here comes from the caller but which mark it is in, by the
 //! kernel.
 //!
-//! Without systemd these are the services of OpenRC (`crate::openrc`).
+//! Without systemd these are the services of OpenRC (`crate::openrc`), and on AcornOS the cron
+//! jobs, which the stop only names.
 //!
 //! It goes by time, so it also counts what somebody else started while a sudo of the AI was
 //! open, and it misses what a unit of the AI's starts later by itself. Root in a mark can change
 //! the ledger. It is for stopping an AI that hides nothing.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -48,11 +49,13 @@ struct System {
     running: BTreeSet<String>,
     /// Paths of unit files and links.
     files: BTreeSet<String>,
+    /// The cron jobs of AcornOS, by path, with a fingerprint of each.
+    jobs: BTreeMap<String, String>,
 }
 
 fn look() -> io::Result<System> {
     if !has_systemd() {
-        return Ok(System { running: openrc::running(), files: openrc::files() });
+        return Ok(System { running: openrc::running(), files: openrc::files(), jobs: openrc::jobs() });
     }
     let kinds = format!("--type={}", KINDS.join(","));
     let (good, text) = systemctl(&["list-units", "--plain", "--no-legend", "--no-pager", "--full", &kinds], QUESTION)?;
@@ -65,7 +68,7 @@ fn look() -> io::Result<System> {
         let name = words.next().filter(|name| is_unit(name))?;
         (words.nth(1)? != "failed").then(|| name.to_owned())
     });
-    Ok(System { running: running.collect(), files: files() })
+    Ok(System { running: running.collect(), files: files(), jobs: BTreeMap::new() })
 }
 
 fn files() -> BTreeSet<String> {
@@ -176,6 +179,7 @@ fn is_gone(sudo: &str) -> bool {
 fn settle(uid: u32, now: &System, ends: impl Fn(&str) -> bool) -> io::Result<()> {
     let mut units = BTreeSet::new();
     let mut filed = BTreeSet::new();
+    let mut jobs = BTreeMap::new();
     let known = read(FILED, uid)?;
     let sudos: Vec<String> = open_sudos(uid)?.into_iter().filter(|sudo| ends(sudo) || is_gone(sudo)).collect();
     for sudo in &sudos {
@@ -188,6 +192,12 @@ fn settle(uid: u32, now: &System, ends: impl Fn(&str) -> bool) -> io::Result<()>
         let started = read(STARTED, uid)?;
         let new = now.files.difference(&then.files).map(|path| unit_of(path));
         filed.extend(new.filter(|&unit| !then.running.contains(unit) || started.contains(unit) || known.contains(unit)).map(str::to_owned));
+        for (path, print) in &now.jobs {
+            let before = then.jobs.get(path);
+            if before != Some(print) {
+                jobs.entry(path.clone()).or_insert_with(|| before.cloned().unwrap_or_else(|| "-".to_owned()));
+            }
+        }
     }
     // A timer's service runs later, when nobody looks.
     let starters: Vec<String> = units.iter().filter(|unit| has_systemd() && !unit.ends_with(".service") && !unit.ends_with(".scope")).cloned().collect();
@@ -200,6 +210,7 @@ fn settle(uid: u32, now: &System, ends: impl Fn(&str) -> bool) -> io::Result<()>
     }
     add(STARTED, uid, &units)?;
     add(FILED, uid, &filed)?;
+    add_jobs(uid, jobs)?;
     for sudo in sudos {
         let _ = fs::remove_file(format!("{OPEN}/{sudo}"));
     }
@@ -232,15 +243,35 @@ fn add(ledger: &str, uid: u32, units: &BTreeSet<String>) -> io::Result<()> {
     private(OpenOptions::new().append(true), &format!("{ledger}/{uid}"))?.write_all(lines.as_bytes())
 }
 
+/// The cron jobs that were made or changed: each path with the fingerprint from before the first
+/// time, `-` when it was not there.
+fn read_jobs(uid: u32) -> io::Result<BTreeMap<String, String>> {
+    match fs::read_to_string(format!("{FILED}/{uid}.cron")) {
+        Ok(text) => Ok(text.lines().filter_map(|line| line.split_once(' ')).map(|(print, path)| (path.to_owned(), print.to_owned())).collect()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn add_jobs(uid: u32, jobs: BTreeMap<String, String>) -> io::Result<()> {
+    let known = read_jobs(uid)?;
+    let new = jobs.iter().filter(|(path, _)| !known.contains_key(*path));
+    let lines: String = new.map(|(path, print)| format!("{print} {path}\n")).collect();
+    if lines.is_empty() {
+        return Ok(());
+    }
+    private(OpenOptions::new().append(true), &format!("{FILED}/{uid}.cron"))?.write_all(lines.as_bytes())
+}
+
 /// Makes `units` the whole ledger.
-fn replace(ledger: &str, uid: u32, units: &BTreeSet<&String>) -> io::Result<()> {
-    let draft = format!("{ledger}/.{uid}");
+fn replace(ledger: &str, name: &str, units: &BTreeSet<&String>) -> io::Result<()> {
+    let draft = format!("{ledger}/.{name}");
     let mut file = private(OpenOptions::new().write(true).truncate(true), &draft)?;
     for unit in units {
         writeln!(file, "{unit}")?;
     }
     file.sync_all()?;
-    fs::rename(draft, format!("{ledger}/{uid}"))?;
+    fs::rename(draft, format!("{ledger}/{name}"))?;
     File::open(ledger)?.sync_all()
 }
 
@@ -253,6 +284,8 @@ pub struct Stopped {
     pub left: Vec<String>,
     /// They start again with the computer.
     pub again: Vec<String>,
+    /// Cron jobs that were made or changed and are still so. They go on.
+    pub jobs: Vec<String>,
     /// What could not be done.
     pub errors: Vec<String>,
 }
@@ -296,10 +329,21 @@ pub fn stop(uid: u32) -> Stopped {
     let there: BTreeSet<&str> = files.iter().map(|path| unit_of(path)).collect();
     let kept = filed.iter().filter(|unit| there.contains(unit.as_str())).collect();
     let left = started.iter().filter(|unit| stopped.left.contains(unit)).collect();
+    // A job that is gone, or says again what it said before, is nothing of the AI's any more.
+    let mut jobs = read_jobs(uid).unwrap_or_else(|error| {
+        stopped.errors.push(format!("the ledger {FILED}/{uid}.cron could not be read ({error})"));
+        BTreeMap::new()
+    });
+    let there = openrc::jobs();
+    jobs.retain(|path, before| there.get(path).is_some_and(|now| now != before));
+    stopped.jobs = jobs.keys().cloned().collect();
+    let lines: Vec<String> = jobs.iter().map(|(path, before)| format!("{before} {path}")).collect();
     if stopped.errors.is_empty() {
-        for (place, units) in [(FILED, kept), (STARTED, left)] {
-            if let Err(error) = replace(place, uid, &units) {
-                stopped.errors.push(format!("the ledger {place}/{uid} could not be written ({error})"));
+        let user = uid.to_string();
+        let cron = format!("{uid}.cron");
+        for (place, name, units) in [(FILED, &user, kept), (STARTED, &user, left), (FILED, &cron, lines.iter().collect())] {
+            if let Err(error) = replace(place, name, &units) {
+                stopped.errors.push(format!("the ledger {place}/{name} could not be written ({error})"));
             }
         }
     }

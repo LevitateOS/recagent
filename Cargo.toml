@@ -5,7 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "The person's AI mark: the launcher that starts a program in one, and the check sudo asks"
+description = "Gives your AI agent root on your own computer, records every start, and stops it all with one command"
+repository = "https://github.com/LevitateOS/recagent"
 
 [lib]
 path = "src/lib.rs"

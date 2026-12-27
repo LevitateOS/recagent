@@ -18,7 +18,7 @@ use crate::list::plain;
 use crate::mark::{ai_owner, control_group, mark_owner, next_step, LOOK_SLICE};
 use crate::system::has_systemd;
 use crate::systemd::systemctl;
-use crate::{ledger, power, record, wire};
+use crate::{ledger, openrc, power, record, wire};
 
 /// How long a client may take to say its line and to take the answer.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -89,9 +89,10 @@ fn stop(uid: u32, other: bool) -> (bool, String) {
     }
 
     let whose = power::whose_ai(uid, other);
-    let mut text = if wrong.is_empty() && left.left.is_empty() { format!("{whose} is stopped.") } else { format!("{whose} is not stopped completely.") };
+    let all = wrong.is_empty() && left.left.is_empty() && left.jobs.is_empty();
+    let mut text = if all { format!("{whose} is stopped.") } else { format!("{whose} is not stopped completely.") };
     let allowed = recmcp_allows(uid);
-    if marks.is_empty() && left.units.is_empty() {
+    if marks.is_empty() && left.units.is_empty() && left.left.is_empty() && left.jobs.is_empty() {
         text += if allowed { " Nothing started with recagent was running." } else { " Nothing of it was running." };
     }
     let mut say = |what: &str, names: &[String]| {
@@ -101,7 +102,11 @@ fn stop(uid: u32, other: bool) -> (bool, String) {
     };
     say("Ended", &marks);
     say("Stopped, started by it with sudo", &left.units);
-    say("Still running", &left.left);
+    let jobs = left.jobs.iter().map(|job| match job.as_str() {
+        openrc::CRONTAB => "root's crontab (to take out what it added: sudo crontab -e)".to_owned(),
+        script => format!("{script} (to remove it: sudo rm {script})"),
+    });
+    say("Still running", &left.left.iter().cloned().chain(jobs).collect::<Vec<_>>());
     say("Not done", &wrong);
     say("These start again with the computer", &left.again);
     if !left.again.is_empty() {
@@ -118,7 +123,7 @@ fn stop(uid: u32, other: bool) -> (bool, String) {
         text += &format!("\nrecmcp still lets this account's programs change the system. {end}");
     }
     text += &format!("\n{}", power::turn_on_again(uid, other));
-    (wrong.is_empty() && left.left.is_empty(), text)
+    (all, text)
 }
 
 /// Whether a grant of recmcp's for `uid` is there and its time is not over.
