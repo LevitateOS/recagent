@@ -26,12 +26,18 @@ const MAX_STRINGS: u32 = 1 << 16;
 pub const HEADER: usize = 32;
 const MAGIC: &[u8; 8] = b"recagnt1";
 
-/// The program cannot be started: a sentence.
+/// The program cannot be started: a sentence. Before [`ASK`], nobody was asked for a password.
 pub const REFUSED: u8 = b'R';
+/// The same because the account's AI is stopped.
+pub const OFF: u8 = b'O';
 /// Before it is started, the person's password is asked for: the body is a token of
-/// [`is_token`], which the client gives to `sudo recagent-launcher --yes`. It answers with one
-/// byte when that is done.
+/// [`is_token`], which the client gives to `sudo recagent-launcher --yes`. It answers with
+/// [`DONE`] when that is done, or with [`WINDOW`]. Neither is a yes.
 pub const ASK: u8 = b'A';
+/// The client's answer: sudo has ended, so the launcher looks whether root said yes.
+pub const DONE: u8 = b'y';
+/// The client's answer: it has no terminal, so the launcher has polkit ask in a window.
+pub const WINDOW: u8 = b'w';
 /// It is being started: a sentence for the person or nothing, and beside it the master of the
 /// new terminal, when there is one.
 pub const STARTED: u8 = b'S';

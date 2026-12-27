@@ -1,8 +1,9 @@
 //! recagent: the command of the person. `recagent run PROGRAM` asks the launcher to start the
 //! program in a mark, and until it ends stands between the person's terminal and the one the
-//! program got. `list`, `stop`, `resume` and `notice` are for seeing and stopping what runs.
+//! program got. `recagent open PROGRAM` is the same for the start scripts that Recipe makes.
+//! `list`, `stop`, `resume` and `notice` are for seeing and stopping what runs.
 
-use std::ffi::{c_char, c_int, CStr, CString, OsStr, OsString};
+use std::ffi::{c_char, c_int, CStr, CString, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -11,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command, ExitCode, Stdio};
 
 use recagent::exec::become_program;
-use recagent::mark::{account, account_id, account_name, groups, in_own_mark, is_admin, next_step};
+use recagent::mark::{account, account_id, account_name, groups, in_own_mark, is_admin, is_looking, next_step};
 use recagent::wire::{self, checked, is_terminal, Request};
 use recagent::events::{Kind, KINDS};
 use recagent::launch::{self, May};
@@ -20,6 +21,7 @@ use recagent::{agents, list, notice, power, serve, system, unit};
 
 const HELP: &str = "\
 Usage: recagent run PROGRAM [ARGUMENT...]
+       recagent open PROGRAM [ARGUMENT...]
        recagent list [--all] [--json]
        recagent stop
        sudo recagent resume
@@ -30,6 +32,11 @@ run     Starts PROGRAM as your AI: sudo inside it asks for no password. Your
         runs as you, in this folder and with this environment, on a terminal of
         its own. It and everything it started end when it ends, or when this
         command does. Only an administrator's AI can be started so.
+open    The same, for the start scripts of the agents that Recipe installs: you
+        type `claude`, or click it in the menu, and it starts as your AI. From
+        the menu a window asks for your password. Without somebody to ask, as
+        in a script, and where your AI cannot have root, PROGRAM starts as it
+        would without recagent.
 list    Your AIs that run now. --all: everybody's.
 stop    Ends all of them at once, and the services and timers they started with
         sudo. On AcornOS it names the cron jobs they made or changed with sudo,
@@ -46,10 +53,10 @@ it last did; it runs when you log in.
 
 Every start is written to /var/lib/recagent/marks.
 
-The exit status of `run` is the program's own, or 128 and the number of the
-signal that ended it. 125 means that recagent did not start it, 126 that it
-cannot be run, 127 that there is no such program. The other commands end with 0
-when they did all of it, else with 1.
+The exit status of `run` and `open` is the program's own, or 128 and the number
+of the signal that ended it. 125 means that recagent did not start it, 126 that
+it cannot be run, 127 that there is no such program. The other commands end with
+0 when they did all of it, else with 1.
 
   -h, --help     this text
   -V, --version  the version
@@ -99,7 +106,7 @@ fn main() -> ExitCode {
     let first = args.first().and_then(|arg| arg.to_str());
     // An `exec` in a container is root. The person's programs, and what they saw, are their
     // account's.
-    if system::is_container() && is_root() && matches!(first, Some("run" | "notice")) {
+    if system::is_container() && is_root() && matches!(first, Some("run" | "open" | "notice")) {
         return become_the_account(&args);
     }
     let said = match first {
@@ -110,11 +117,12 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
         Some("-V" | "--version") => writeln!(io::stdout(), "recagent {}", env!("CARGO_PKG_VERSION")),
-        Some("run") if matches!(args.get(1).and_then(|arg| arg.to_str()), Some("-h" | "--help")) => io::stdout().write_all(help(HELP).as_bytes()),
-        Some("run") => {
+        Some("run" | "open") if matches!(args.get(1).and_then(|arg| arg.to_str()), Some("-h" | "--help")) => io::stdout().write_all(help(HELP).as_bytes()),
+        Some(command @ ("run" | "open")) => {
+            let how = if command == "open" { How::Open } else { How::Run };
             let program = args[1..].strip_prefix(&[OsString::from("--")]).unwrap_or(&args[1..]);
             return match program.first() {
-                Some(name) if !name.is_empty() => run(program),
+                Some(name) if !name.is_empty() => run(program, how),
                 _ => fail("name the program to start, as in: recagent run claude"),
             };
         }
@@ -135,9 +143,9 @@ fn help(text: &str) -> String {
     format!(
         "{text}
 This is a container. From outside put `podman exec -it acornoci` before each
-command: you are its administrator then, and need no password. `run` starts the
-program as the account acorn, and asks for no password. `recagent serve` is the
-container's own command.
+command: you are its administrator then, and need no password. `run` and `open`
+start the program as the account acorn, and ask for no password. `recagent
+serve` is the container's own command.
 "
     )
 }
@@ -520,25 +528,100 @@ fn say(what: &str) {
     let _ = writeln!(io::stderr(), "recagent: {what}");
 }
 
-fn run(program: &[OsString]) -> ExitCode {
+/// How a program is started as the person's AI.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    /// `recagent run`: so, or not at all.
+    Run,
+    /// `recagent open`, which Recipe's start scripts use in place of the program itself: where
+    /// nobody can be asked, or it cannot be an AI's, it starts as if recagent were not there.
+    Open,
+}
+
+/// Set to 1 by the menu entries that Recipe makes. The program never gets it.
+const WINDOW: &[u8] = b"RECAGENT_WINDOW=";
+
+/// Why the program was not started: a sentence for the person.
+enum NotStarted {
+    /// Before anybody was asked for a password.
+    Unasked(String),
+    /// After that, or because the AI is stopped.
+    Refused(String),
+}
+use NotStarted::{Refused, Unasked};
+
+fn run(program: &[OsString], how: How) -> ExitCode {
     let args: Vec<CString> = program.iter().filter_map(|arg| CString::new(arg.clone().into_vec()).ok()).collect();
-    let env = environment();
+    let (marks, env): (Vec<CString>, Vec<CString>) = environment().into_iter().partition(|entry| entry.to_bytes().starts_with(WINDOW));
+    let terminals = [0, 1, 2].map(is_terminal);
+    // A start from a menu: what the person has to know goes to their desktop too.
+    let from_menu = how == How::Open && !terminals.contains(&true) && marks.iter().any(|entry| entry.to_bytes() == [WINDOW, b"1"].concat());
+    let tell = |what: &str| {
+        say(what);
+        if from_menu {
+            let _ = notice::show(what, false);
+        }
+    };
+    let directly = || {
+        // Rust ignores this signal, and the program would too.
+        // SAFETY: the call sets the default action, which is always a valid one.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        let (code, why) = become_program(&args, &env);
+        tell(&why);
+        ExitCode::from(code)
+    };
     // The word of a system that lies about it costs nothing: the program then starts as it
     // would without this command.
     if in_own_mark() {
-        let (code, why) = become_program(&args, &env);
-        say(&why);
-        return ExitCode::from(code);
+        return directly();
     }
+    if how == How::Open {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        if is_root() || !is_admin(uid) {
+            return directly();
+        }
+        // Where a sandbox hides whether it is, the launcher looks.
+        if power::is_on(uid).is_ok_and(|on| !on) {
+            tell(&power::refusal(uid, false).unwrap_or_default());
+            return ExitCode::from(NOT_STARTED);
+        }
+        // In a container nobody is asked. An AI that may only look has no way to the launcher.
+        let asks = !system::is_container() || is_looking();
+        if asks && !from_menu && !terminals.contains(&true) {
+            return directly();
+        }
+        // Many desktop apps allow one copy: a second start hands over to the first and ends.
+        if from_menu && list::runs(uid, &args[0].to_string_lossy()).unwrap_or(false) {
+            return directly();
+        }
+    }
+    match start(&args, &env, terminals, from_menu, &tell) {
+        Ok(status) => status,
+        Err(Unasked(why)) if how == How::Open => {
+            // The reason is a sentence of its own here.
+            let (first, rest) = why.split_at(why.chars().next().map_or(0, char::len_utf8));
+            let name = list::plain(list::file_name(&args[0].to_string_lossy()));
+            tell(&format!("{name} starts without root. {}{rest}", first.to_uppercase()));
+            directly()
+        }
+        Err(Unasked(why) | Refused(why)) => {
+            tell(&why);
+            ExitCode::from(NOT_STARTED)
+        }
+    }
+}
+
+/// Has the launcher start the program in a mark, and stays until it has ended.
+fn start(args: &[CString], env: &[CString], terminals: [bool; 3], from_menu: bool, tell: &dyn Fn(&str)) -> Result<ExitCode, NotStarted> {
     let folder = match std::env::current_dir() {
         Ok(folder) => CString::new(folder.into_os_string().into_vec()).unwrap_or_default(),
-        Err(error) => return fail(&format!("this folder cannot be used ({error}). Go to another one and try again.")),
+        Err(error) => return Err(Unasked(format!("this folder cannot be used ({error}). Go to another one and try again."))),
     };
 
-    let terminals = [0, 1, 2].map(is_terminal);
     let mut terminal = Terminal::find(terminals);
     if terminal.is_none() && terminals.contains(&true) {
-        return fail("the terminal could not be opened.");
+        return Err(Unasked("the terminal could not be opened.".to_owned()));
     }
     let (rows, columns) = terminal.as_ref().map_or((0, 0), |terminal| terminal.size());
     // SAFETY: umask only swaps a number of this process, which has one thread.
@@ -547,21 +630,14 @@ fn run(program: &[OsString]) -> ExitCode {
         libc::umask(umask);
         umask
     };
-    let request = Request { folder, args, env };
+    let request = Request { folder, args: args.to_vec(), env: env.to_vec() };
     let Some(message) = request.encode(terminals, umask, rows, columns) else {
-        return fail("the arguments and the environment are too large together (4 MiB at most).");
+        return Err(Unasked("the arguments and the environment are too large together (4 MiB at most).".to_owned()));
     };
 
-    let socket = match UnixStream::connect(wire::SOCKET) {
-        Ok(socket) => socket,
-        Err(error) => {
-            return fail(&format!(
-                "the launcher does not answer at {} ({error}). {}",
-                wire::SOCKET,
-                system::start_it("recagent.socket")
-            ))
-        }
-    };
+    let socket = UnixStream::connect(wire::SOCKET).map_err(|error| {
+        Unasked(format!("the launcher does not answer at {} ({error}). {}", wire::SOCKET, system::start_it("recagent.socket")))
+    })?;
     // A terminal is named, not sent: the program must not share it with the person's others.
     let streams: Vec<RawFd> = (0..3).filter(|&stream| !terminals[stream as usize]).collect();
     // The launcher may refuse before it has read everything; its answer says why.
@@ -570,59 +646,65 @@ fn run(program: &[OsString]) -> ExitCode {
     let mut answer = wire::read_frame(&socket);
     let token = match &answer {
         Ok((wire::ASK, token, _)) => Some(token.clone()),
-        _ => None,
+        Ok((wire::STARTED, ..)) => None,
+        // Before the signals are blocked, which the program would get so.
+        _ => return Err(not_started(answer, Unasked)),
     };
     if let Some(token) = &token {
-        if let Err(why) = ask_password(&program[0], token) {
-            return fail(&why);
+        if from_menu {
+            // The launcher asks, in a window. Should this command end meanwhile, the window goes.
+            let _ = wire::send(&socket, &[wire::WINDOW], &[]);
+            answer = wire::read_frame(&socket);
+        } else {
+            ask_password(&args[0].to_string_lossy(), token).map_err(Refused)?;
         }
     }
     // Not before the password: a blocked Ctrl-C would not end the question for it.
-    let signals = match signals() {
-        Ok(signals) => signals,
-        Err(error) => return fail(&format!("the signals could not be set up ({error}).")),
-    };
-    if token.is_some() {
+    let signals = signals().map_err(|error| Refused(format!("the signals could not be set up ({error}).")))?;
+    if token.is_some() && !from_menu {
         // A launcher that stopped waiting says why in its answer.
-        let _ = wire::send(&socket, b"y", &[]);
+        let _ = wire::send(&socket, &[wire::DONE], &[]);
         answer = wire::read_frame(&socket);
     }
     let master = match answer {
         Ok((wire::STARTED, note, master)) => {
             if !note.is_empty() {
-                say(&String::from_utf8_lossy(&note));
+                tell(&String::from_utf8_lossy(&note));
             }
             master.map(File::from)
         }
-        Ok((_, why, _)) => return fail(&String::from_utf8_lossy(&why)),
-        Err(error) => {
-            return fail(&format!(
-                "the launcher ended the connection ({error}). It takes 64 programs of one account at a time; `{}` has more.",
-                system::log_of_unit("recagent.socket")
-            ))
-        }
+        _ => return Err(not_started(answer, Refused)),
     };
 
     let outcome = relay(&socket, &signals, master, terminal.as_mut());
     // The terminal is as it was before anything more is said.
     drop(terminal);
     match outcome {
-        Ok(Outcome::Ended(status)) => ExitCode::from(status),
-        Ok(Outcome::Refused(why)) => fail(&why),
-        Err(error) => {
-            say(&format!("the connection to the launcher broke ({error}), and the program is stopped."));
-            ExitCode::from(NOT_STARTED)
-        }
+        Ok(Outcome::Ended(status)) => Ok(ExitCode::from(status)),
+        Ok(Outcome::Refused(why)) => Err(Refused(why)),
+        Err(error) => Err(Refused(format!("the connection to the launcher broke ({error}), and the program is stopped."))),
+    }
+}
+
+/// What an answer that is no start says. `kind` is what it is, but that the AI is stopped.
+fn not_started(answer: io::Result<(u8, Vec<u8>, Option<OwnedFd>)>, kind: fn(String) -> NotStarted) -> NotStarted {
+    match answer {
+        Ok((wire::OFF, why, _)) => Refused(String::from_utf8_lossy(&why).into_owned()),
+        Ok((_, why, _)) => kind(String::from_utf8_lossy(&why).into_owned()),
+        Err(error) => kind(format!(
+            "the launcher ended the connection ({error}). It takes 64 programs of one account at a time; `{}` has more.",
+            system::log_of_unit("recagent.socket")
+        )),
     }
 }
 
 /// Has the person give their password to sudo, which then notes for the launcher that they
 /// did. With a command `-k` makes sudo pass over a password it remembers. It asks on the
 /// terminal itself.
-fn ask_password(program: &OsStr, token: &[u8]) -> Result<(), String> {
+fn ask_password(program: &str, token: &[u8]) -> Result<(), String> {
     let token = std::str::from_utf8(token).ok().filter(|token| wire::is_token(token));
     let Some(token) = token else { return Err("the launcher did not ask in a way this command understands, so nothing was started.".to_owned()) };
-    say(&format!("this starts {} as your AI. It then has root without asking again.", list::plain(&program.to_string_lossy())));
+    say(&format!("this starts {} as your AI. It then has root without asking again.", list::plain(list::file_name(program))));
     let asked = Command::new("/usr/bin/sudo")
         .args(["-k", "--", serve::LAUNCHER, "--yes", token])
         .stdin(Stdio::null())

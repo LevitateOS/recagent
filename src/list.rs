@@ -63,6 +63,16 @@ pub fn list(uid: u32, everybody: bool, json: bool) -> io::Result<String> {
     Ok(text)
 }
 
+/// Whether the program at `path` runs in a mark of `uid`, by root's record and the system.
+pub fn runs(uid: u32, path: &str) -> io::Result<bool> {
+    let boot = record::boot()?;
+    let starts = record::starts()?;
+    let units = if has_systemd() { units_of_systemd(Some(uid))? } else { groups(Some(uid)) };
+    Ok(units.iter().any(|(name, _)| {
+        unit_owner(name).is_some() && starts.iter().any(|start| start.unit == *name && start.boot == boot && start.path.as_deref() == Some(path))
+    }))
+}
+
 fn running(uid: Option<u32>) -> io::Result<Vec<Mark>> {
     // Without the record there is still what the system says.
     let boot = record::boot()?;
@@ -113,6 +123,11 @@ fn groups(uid: Option<u32>) -> Vec<(String, Option<u64>)> {
     };
     let own = |name: &str| ai_owner(name).is_some_and(|owner| uid.is_none_or(|uid| uid == owner));
     names.filter(|name| own(name) && runs(name)).map(|name| (name, None)).collect()
+}
+
+/// The name of `program`, a name or a path.
+pub fn file_name(program: &str) -> &str {
+    program.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or(program)
 }
 
 /// A program's name as text for a terminal: whoever started it chose the name.

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use std::{env, fs, thread};
 
-use crate::list::{local, plain};
+use crate::list::{file_name, local, plain};
 use crate::mark::in_own_mark;
 use crate::power;
 use crate::record::{self, Start};
@@ -80,7 +80,7 @@ fn unseen(uid: u32) -> io::Result<Option<(String, PathBuf, Seen)>> {
 fn lines(new: &[Start]) -> String {
     let mut programs: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     for start in new {
-        let mut name = plain(start.program.rsplit('/').next().unwrap_or(&start.program));
+        let mut name = plain(file_name(&start.program));
         if let Some(rule) = &start.rule {
             name += &format!(" by the rule {}", plain(rule));
         }
@@ -109,21 +109,25 @@ fn memory() -> io::Result<PathBuf> {
 
 /// `stays`: it stays on the screen until the person closes it.
 fn notify(lines: &str, stays: bool) -> io::Result<()> {
-    // Its text may be read as markup.
-    let text = lines.trim_end().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     // At a login the desktop may not show notices yet. The alarm ends the tries.
-    loop {
-        let status = Command::new("notify-send")
-            .args(["--app-name=recagent", "--icon=dialog-information"])
-            .args(stays.then_some("--expire-time=0"))
-            .args(["--", "Your AI", &text])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if status.success() {
-            return Ok(());
-        }
+    while !show(lines, stays)? {
         thread::sleep(Duration::from_millis(500));
     }
+    Ok(())
+}
+
+/// One notification of the desktop. An error when there is no `notify-send`, and false when it
+/// failed.
+pub fn show(lines: &str, stays: bool) -> io::Result<bool> {
+    // Its text may be read as markup.
+    let text = lines.trim_end().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let status = Command::new("notify-send")
+        .args(["--app-name=recagent", "--icon=dialog-information"])
+        .args(stays.then_some("--expire-time=0"))
+        .args(["--", "Your AI", &text])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    Ok(status.success())
 }

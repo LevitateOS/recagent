@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{fchown, OpenOptionsExt, PermissionsExt};
 
-use crate::mark::{ai_owner, control_group, group_id, ADMIN_GROUP};
+use crate::mark::{ai_owner, born, control_group, group_id, ADMIN_GROUP};
 
 pub const RECORDS: &str = "/var/lib/recagent/marks";
 const OLDER: &str = "/var/lib/recagent/marks.1";
@@ -27,6 +27,8 @@ pub struct Start {
     pub unit: String,
     /// The line of an end has none, so it does not read as a start.
     pub program: String,
+    /// Where it is, when the one who asked said so.
+    pub path: Option<String>,
     /// The rule that started it, when no person did.
     pub rule: Option<String>,
 }
@@ -37,9 +39,7 @@ pub fn boot() -> io::Result<String> {
         return Ok(boot);
     }
     // That is the computer's. A container starts more often, and its marks count from 1 then.
-    let first = fs::read_to_string("/proc/1/stat")?;
-    let since = first.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(19));
-    Ok(format!("{boot}-{}", since.ok_or(io::ErrorKind::InvalidData)?))
+    Ok(format!("{boot}-{}", born(1)?))
 }
 
 /// The starts on record, the oldest first.

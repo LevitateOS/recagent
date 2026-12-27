@@ -120,6 +120,21 @@ pub fn in_own_mark() -> bool {
     std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|cgroups| mark_owner(&cgroups) == Some(uid))
 }
 
+/// Whether this process runs behind the walls of `look`.
+pub fn is_looking() -> bool {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    cgroups.lines().any(|line| line.strip_prefix("0::/").and_then(|path| path.strip_prefix(LOOK_SLICE)).is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// When the process `pid` started, in the kernel's ticks since the computer did. With the pid it
+/// names one process: a later one with the same pid has another.
+pub fn born(pid: i32) -> std::io::Result<u64> {
+    let about = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    // The name before it can hold spaces and brackets.
+    let since = about.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(19)?.parse().ok());
+    since.ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+}
+
 /// Decimal digits only: no sign and no leading zero.
 fn is_number(text: &str) -> bool {
     !text.is_empty()

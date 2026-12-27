@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::list::file_name;
 use crate::mark::{account_name, group_id, is_admin, ptrace_is_limited, LOOK_SLICE, MARK_GROUP};
 use crate::wire::{checked, Header, Request, HANDOVER};
 use crate::{agents, ledger, look, power, record, settings, system, unit};
@@ -107,7 +108,10 @@ pub fn start(order: Order, run: impl FnOnce(Command, &str, &[&str], Option<Termi
     // Without systemd sudo's PAM file needs no second one.
     let shipped = SHIPPED.iter().filter(|(live, _)| system::has_systemd() || !live.ends_with("sudo-session"));
     let changed: Vec<&str> = shipped.filter(|(live, copy)| !same_file(live, copy)).map(|(live, _)| *live).collect();
-    let program = request.args.first().map(|name| beginning(&name.to_string_lossy(), 256)).unwrap_or_default();
+    let given = request.args.first().map(|name| name.to_string_lossy()).unwrap_or_default();
+    let program = beginning(file_name(&given), 256);
+    let path = given.contains('/').then(|| beginning(&given, 1024));
+    drop(given);
     let arguments = request.args.len() - 1;
     let record = Start {
         time: now(),
@@ -116,6 +120,7 @@ pub fn start(order: Order, run: impl FnOnce(Command, &str, &[&str], Option<Termi
         n: number,
         unit: &unit,
         program: &program,
+        path: path.as_deref(),
         arguments,
         folder: beginning(&request.folder.to_string_lossy(), 1024),
         changed: &changed,
@@ -344,6 +349,9 @@ struct Start<'a> {
     n: u64,
     unit: &'a str,
     program: &'a str,
+    /// Where it is, when the one who asked said so: `recagent open` looks for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<&'a str>,
     /// Their number: the text can hold a secret.
     arguments: usize,
     folder: String,

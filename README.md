@@ -10,8 +10,11 @@ recagent stop            # end them all, and the services they started
 sudo recagent resume     # allow them again
 ```
 
-Your agent runs as you. `recagent run` asks for your password once, when it
-starts; `sudo` inside it then asks for nothing. Your own terminals keep asking.
+An agent that you installed with Recipe needs no `recagent run`: type `claude`, or
+click it in the menu, and it starts as your AI.
+
+Your agent runs as you. Your password is asked once, when it starts; `sudo`
+inside it then asks for nothing. Your own terminals keep asking.
 Every start is recorded, and when the agent ends, the programs it started end
 with it. What it started as a service stays until you run `recagent stop`. A
 rule can also start an agent by itself when a service fails, a disk is nearly
@@ -53,7 +56,7 @@ password inside it.
 
 | Program | Who runs it | What it does |
 |---|---|---|
-| `/usr/bin/recagent` | the person | `recagent run PROGRAM [ARGUMENT...]` starts a program in a mark; `list`, `stop`, `resume`, `notice` and `rules` |
+| `/usr/bin/recagent` | the person | `recagent run PROGRAM [ARGUMENT...]` starts a program in a mark, `recagent open` does so for the start scripts of Recipe; `list`, `stop`, `resume`, `notice` and `rules` |
 | `/usr/libexec/recagent/recagent-launcher` | systemd, as root, for each connection | decides, records, starts the unit; with `--stop` it is the stop switch, and with `--watch` the watcher of the rules. With `--yes`, run through sudo by `recagent run`, it notes that the password was given |
 | `/usr/libexec/recagent/recagent-start` | systemd, in the mark | as the person: becomes the program, with `--look` behind the walls below; as root, `--ended`: notes how it ended |
 | `/usr/libexec/recagent/recagent-check` | sudo's PAM stack | says whether the caller is in a mark, and notes what a sudo in one leaves behind |
@@ -111,8 +114,36 @@ error in any of these checks is a refusal too. One account can have 64 running.
 | `/run/recagent/sudo/`, `/run/recagent/ledger/`, `/var/lib/recagent/ledger/` | what each open sudo in a mark found, the units an AI started, and those it made a file or a link for |
 | `/usr/share/recagent/` | the release's `/etc/pam.d/sudo`, `sudo-session` and `/etc/sudoers.d/agent-mark`; the launcher names those that differ, and starts the program |
 
-The units and the folders' tmpfiles rule are in `dist/`. The record has the
-program's name and the number of its arguments, not their text.
+The units, the folders' tmpfiles rule and the polkit action are in `dist/`. The record
+has the program's name, its path when it was started by one, and the number of its
+arguments, not their text.
+
+## recagent open
+
+`recagent open PROGRAM [ARGUMENT...]` is what the start scripts use that Recipe makes
+for the agents it installs. PROGRAM is the full path in the package; the question,
+`list`, the notice and the record say its name. It is `recagent run`, but where that
+cannot ask or start, the program starts as it would without recagent. In this order:
+
+| When | Then |
+|---|---|
+| it is in a mark of the same account | the program starts there, and nothing is asked |
+| root, or an account outside `wheel`, starts it | the program starts, without a word |
+| the account's AI is stopped | nothing starts, and it says so |
+| none of the standard streams is a terminal, as in a script, and it is not a start from a menu | the program starts without root, without a word |
+| the launcher does not answer, or refuses before it asked for the password | the program starts without root, and one line says why |
+| the password is not given, or something goes wrong after the question | nothing starts, and it says so |
+
+In a container nobody is asked, so the fourth line does not count there.
+
+A menu entry starts the script with `RECAGENT_WINDOW=1`, which the program never gets.
+Without a terminal a window of the desktop then asks for the password. The launcher
+itself has polkit ask (`pkcheck`, the action `org.levitateos.recagent.start`), about the
+process that connected to it, and starts nothing without polkit's yes. Each start asks.
+It has 10 minutes, and the window goes when the command does. What goes wrong is shown
+as a notification too, where `notify-send` is installed. A program that runs in a mark
+of the account already, by its full path, starts without a question and without a mark:
+a desktop app that allows one copy then hands over to the one that runs.
 
 ## recagent list
 
