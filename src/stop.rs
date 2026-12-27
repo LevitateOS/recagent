@@ -76,7 +76,11 @@ fn stop(uid: u32, other: bool) -> (bool, String) {
     for session in sessions {
         match fs::write(session.join("cgroup.kill"), "1") {
             Err(error) if error.kind() != io::ErrorKind::NotFound => wrong.push(format!("{} did not end ({error})", session.display())),
-            _ => marks.extend(session.file_name().map(|name| name.to_string_lossy().into_owned())),
+            _ => marks.extend(session.file_name().map(|name| {
+                let name = name.to_string_lossy();
+                // elogind's is a bare number.
+                if has_systemd() { name.into_owned() } else { format!("login session {name}") }
+            })),
         }
     }
     let left = ledger::stop(uid);
@@ -212,9 +216,20 @@ fn sessions_of_marks(uid: u32) -> BTreeSet<PathBuf> {
         .filter_map(|(pid, (_, cgroup))| {
             let path = cgroup.lines().find_map(|line| line.strip_prefix("0::/"))?;
             let name = path.rsplit('/').next()?;
-            (name.starts_with("session-") && name.ends_with(".scope") && from_mark(*pid)).then(|| Path::new("/sys/fs/cgroup").join(path))
+            (is_session(path, name) && from_mark(*pid)).then(|| Path::new("/sys/fs/cgroup").join(path))
         })
         .collect()
+}
+
+/// Whether the control group at `path`, from the root of the tree, is a login session's: a
+/// scope of systemd's, or elogind's, which is at the top and named by the session's number
+/// alone.
+fn is_session(path: &str, name: &str) -> bool {
+    if has_systemd() {
+        return name.starts_with("session-") && name.ends_with(".scope");
+    }
+    let number = name.strip_prefix('c').unwrap_or(name);
+    path == name && !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Whether no process is left in the mark, or the mark itself.

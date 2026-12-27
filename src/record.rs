@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{fchown, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{fchown, FileExt, OpenOptionsExt, PermissionsExt};
 
 use crate::mark::{ai_owner, born, control_group, group_id, ADMIN_GROUP};
 
@@ -31,6 +31,9 @@ pub struct Start {
     pub path: Option<String>,
     /// The rule that started it, when no person did.
     pub rule: Option<String>,
+    /// The files of [`crate::launch`] that were not as the release ships them.
+    #[serde(default)]
+    pub changed: Vec<String>,
 }
 
 pub fn boot() -> io::Result<String> {
@@ -80,7 +83,15 @@ pub fn write(entry: &impl serde::Serialize) -> io::Result<()> {
             eprintln!("{RECORDS} is full and could not be replaced: {error}");
         }
     }
-    let mut file = open(OpenOptions::new().append(true), RECORDS)?;
+    let mut file = open(OpenOptions::new().read(true).append(true), RECORDS)?;
+    // A line that a full disk or a power cut left unfinished must not take this one with it.
+    let mut last = *b"\n";
+    if let Some(end) = file.metadata()?.len().checked_sub(1) {
+        file.read_exact_at(&mut last, end)?;
+    }
+    if last != *b"\n" {
+        line.insert(0, b'\n');
+    }
     file.write_all(&line)?;
     file.sync_all()?;
     sync_folder()

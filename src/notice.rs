@@ -98,6 +98,10 @@ fn lines(new: &[Start]) -> String {
     if programs.len() > NAMED {
         text += &format!("Started as your AI: {} other programs\n", programs.len() - NAMED);
     }
+    // As the last of these starts found them.
+    if let Some(start) = new.last().filter(|start| !start.changed.is_empty()) {
+        text += &format!("Not as this release ships them: {}\n", plain(&start.changed.join(" ")));
+    }
     text
 }
 

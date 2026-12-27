@@ -21,10 +21,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::mark::ai_owner;
+use crate::mark::{account, ai_owner};
 use crate::openrc;
 use crate::system::has_systemd;
-use crate::systemd::{is_running, property, show, systemctl, QUESTION};
+use crate::systemd::{is_running, property, show, systemctl};
 
 /// What there was at the open of each sudo, `<uid>-<pid>-<start time>`.
 const OPEN: &str = "/run/recagent/sudo";
@@ -36,7 +36,7 @@ const FILED: &str = "/var/lib/recagent/ledger";
 const PLACES: [&str; 3] = ["/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system"];
 /// The kinds of unit that run something or start one that does.
 const KINDS: [&str; 5] = ["service", "timer", "socket", "path", "scope"];
-/// How long the units may take to stop. Then they are killed.
+/// How long systemd may take to list the units, and the units to stop. Then they are killed.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// The launcher's, the stop switch's and the watcher's own units. An AI that makes a rule starts
 /// the last one through its sudo.
@@ -58,7 +58,7 @@ fn look() -> io::Result<System> {
         return Ok(System { running: openrc::running(), files: openrc::files(), jobs: openrc::jobs() });
     }
     let kinds = format!("--type={}", KINDS.join(","));
-    let (good, text) = systemctl(&["list-units", "--plain", "--no-legend", "--no-pager", "--full", &kinds], QUESTION)?;
+    let (good, text) = systemctl(&["list-units", "--plain", "--no-legend", "--no-pager", "--full", &kinds], PATIENCE)?;
     if !good {
         return Err(io::Error::other("systemctl list-units failed"));
     }
@@ -177,6 +177,7 @@ fn is_gone(sudo: &str) -> bool {
 /// Closes the sudos of `uid` that are gone and those that `ends` names: what is there now and
 /// was not at their open is the AI's.
 fn settle(uid: u32, now: &System, ends: impl Fn(&str) -> bool) -> io::Result<()> {
+    forget_former(uid)?;
     let mut units = BTreeSet::new();
     let mut filed = BTreeSet::new();
     let mut jobs = BTreeMap::new();
@@ -232,6 +233,42 @@ fn read(ledger: &str, uid: u32) -> io::Result<BTreeSet<String>> {
     }
 }
 
+// Whose the ledgers are is in `<uid>.account` beside the lasting one: a number is given out
+// again once its account is gone.
+
+fn name_of(uid: u32) -> Option<Vec<u8>> {
+    account(uid).map(|account| account.name.into_bytes())
+}
+
+/// Discards the ledgers that another account left, which had the number before.
+fn forget_former(uid: u32) -> io::Result<()> {
+    let signed = format!("{FILED}/{uid}.account");
+    let former = match fs::read(&signed) {
+        Ok(name) => name,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if former.is_empty() || name_of(uid).is_none_or(|name| name == former) {
+        return Ok(());
+    }
+    for path in [format!("{STARTED}/{uid}"), format!("{FILED}/{uid}"), format!("{FILED}/{uid}.cron"), signed] {
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Writes down whose the ledgers of `uid` are. When that fails, on a full disk perhaps, the
+/// ledger is written all the same: one without a name counts as the account's own.
+fn sign(uid: u32) {
+    if let Some(name) = name_of(uid) {
+        let file = private(OpenOptions::new().write(true).truncate(true), &format!("{FILED}/{uid}.account"));
+        let _ = file.and_then(|mut file| file.write_all(&name));
+    }
+}
+
 /// Adds what the ledger does not have. A sudo waits for this, so it does not wait for the disk:
 /// a crash that loses the line most likely loses the unit file too.
 fn add(ledger: &str, uid: u32, units: &BTreeSet<String>) -> io::Result<()> {
@@ -240,6 +277,7 @@ fn add(ledger: &str, uid: u32, units: &BTreeSet<String>) -> io::Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
+    sign(uid);
     private(OpenOptions::new().append(true), &format!("{ledger}/{uid}"))?.write_all(lines.as_bytes())
 }
 
@@ -260,6 +298,7 @@ fn add_jobs(uid: u32, jobs: BTreeMap<String, String>) -> io::Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
+    sign(uid);
     private(OpenOptions::new().append(true), &format!("{FILED}/{uid}.cron"))?.write_all(lines.as_bytes())
 }
 
@@ -293,6 +332,10 @@ pub struct Stopped {
 /// Stops what the ledger of `uid` has. Every step goes on when one before it fails.
 pub fn stop(uid: u32) -> Stopped {
     let mut stopped = Stopped::default();
+    // Also when nothing can be looked up, and so nothing is settled.
+    if let Err(error) = forget_former(uid) {
+        stopped.errors.push(format!("the ledger of an account that had this number before could not be removed ({error})"));
+    }
     let now = look();
     let settled = match &now {
         // Every mark is ended, so no sudo of one is open.

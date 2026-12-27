@@ -58,9 +58,9 @@ fn empty(at: &Path, flags: libc::c_ulong, options: &str) -> io::Result<()> {
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", at.display())))
 }
 
-/// Makes the whole file system read-only, and the places that a program needs to write in new
-/// and empty.
-pub fn build(account: &Account, uid: u32) -> io::Result<()> {
+/// Makes the whole file system read-only, for this process and what it becomes. It has to have
+/// a namespace of mounts of its own. It makes system calls alone, so a `pre_exec` can call it.
+pub fn read_only() -> io::Result<()> {
     // SAFETY: the paths are C strings and `read_only` is what mount_setattr reads, with its size.
     unsafe {
         // Nothing that is mounted from here on shows up on the other side.
@@ -75,6 +75,13 @@ pub fn build(account: &Account, uid: u32) -> io::Result<()> {
             size_of::<libc::mount_attr>(),
         ))?;
     }
+    Ok(())
+}
+
+/// Makes the whole file system read-only, and the places that a program needs to write in new
+/// and empty.
+pub fn build(account: &Account, uid: u32) -> io::Result<()> {
+    read_only()?;
 
     // Taken out of the folders that are covered below.
     let devices = DEVICES.map(|name| taken(&Path::new("/dev").join(name)));
@@ -189,19 +196,7 @@ pub fn close_calls(scoped: bool) -> io::Result<()> {
         scope()?;
     }
 
-    // Where the parts of `seccomp_data` are: the number, the architecture, the first argument.
-    let load = |at: u32| step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, at, 0, 0);
-    let is = |value: u32, yes: u8, no: u8| step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, value, yes, no);
-    let end = |action: u32| step(libc::BPF_RET | libc::BPF_K, action, 0, 0);
-    let refuse = |error: libc::c_int| end(libc::SECCOMP_RET_ERRNO | error as u32);
-    let mut filter = vec![
-        load(4),
-        is(X86_64, 1, 0),
-        refuse(libc::EPERM),
-        load(0),
-        // The numbers of x32.
-        step(libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K, 0x4000_0000, 0, 1),
-        refuse(libc::EPERM),
+    let mut rules = vec![
         // Its flags are in memory, which a filter cannot read. Programs then use clone.
         is(libc::SYS_clone3 as u32, 0, 1),
         refuse(libc::ENOSYS),
@@ -218,9 +213,71 @@ pub fn close_calls(scoped: bool) -> io::Result<()> {
         refuse(libc::EAFNOSUPPORT),
         end(libc::SECCOMP_RET_ALLOW),
     ];
+    rules.extend(ways_out());
     for call in REFUSED {
-        filter.extend([is(*call as u32, 0, 1), refuse(libc::EPERM)]);
+        rules.extend([is(*call as u32, 0, 1), refuse(libc::EPERM)]);
     }
+    filter(rules)
+}
+
+/// The part of [`close_calls`] that systemd has no property for, so `recagent-start` adds it to
+/// its walls. It needs `no_new_privs`.
+pub fn close_ways_out() -> io::Result<()> {
+    filter(ways_out().to_vec())
+}
+
+/// No pair of sockets that sends to any address, and no broadcast.
+fn ways_out() -> [libc::sock_filter; 14] {
+    [
+        is(libc::SYS_socketpair as u32, 0, 6),
+        load(24),
+        step(libc::BPF_ALU | libc::BPF_AND | libc::BPF_K, 0xf, 0, 0),
+        is(libc::SOCK_STREAM as u32, 2, 0),
+        is(libc::SOCK_SEQPACKET as u32, 1, 0),
+        refuse(libc::EPERM),
+        end(libc::SECCOMP_RET_ALLOW),
+        is(libc::SYS_setsockopt as u32, 0, 6),
+        load(24),
+        is(libc::SOL_SOCKET as u32, 0, 2),
+        load(32),
+        is(libc::SO_BROADCAST as u32, 1, 0),
+        end(libc::SECCOMP_RET_ALLOW),
+        refuse(libc::EPERM),
+    ]
+}
+
+// Where the parts of `seccomp_data` are: the number at 0, the architecture at 4, the arguments
+// from 16 on, 8 bytes each.
+
+fn load(at: u32) -> libc::sock_filter {
+    step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, at, 0, 0)
+}
+
+fn is(value: u32, yes: u8, no: u8) -> libc::sock_filter {
+    step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, value, yes, no)
+}
+
+fn end(action: u32) -> libc::sock_filter {
+    step(libc::BPF_RET | libc::BPF_K, action, 0, 0)
+}
+
+fn refuse(error: libc::c_int) -> libc::sock_filter {
+    end(libc::SECCOMP_RET_ERRNO | error as u32)
+}
+
+/// Sets a filter of `rules`, each of which finds the number of the call loaded and leaves it so.
+/// What none of them ends is allowed.
+fn filter(rules: Vec<libc::sock_filter>) -> io::Result<()> {
+    let mut filter = vec![
+        load(4),
+        is(X86_64, 1, 0),
+        refuse(libc::EPERM),
+        load(0),
+        // The numbers of x32.
+        step(libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K, 0x4000_0000, 0, 1),
+        refuse(libc::EPERM),
+    ];
+    filter.extend(rules);
     filter.push(end(libc::SECCOMP_RET_ALLOW));
     let program = libc::sock_fprog { len: filter.len() as libc::c_ushort, filter: filter.as_mut_ptr() };
     // SAFETY: `program` names the filter and its length, and both outlive the call.

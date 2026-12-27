@@ -3,11 +3,13 @@
 
 use std::ffi::CStr;
 use std::io;
+use std::time::UNIX_EPOCH;
 
 use crate::launch::May;
 use crate::mark::{account_name, ai_owner, control_group, unit_owner, LOOK_SLICE};
 use crate::system::has_systemd;
 use crate::systemd::{is_running, property, show};
+use crate::wire::HANDOVER;
 use crate::{power, record};
 
 #[derive(serde::Serialize)]
@@ -122,7 +124,19 @@ fn groups(uid: Option<u32>) -> Vec<(String, Option<u64>)> {
         events.lines().any(|line| line == "populated 1")
     };
     let own = |name: &str| ai_owner(name).is_some_and(|owner| uid.is_none_or(|uid| uid == owner));
-    names.filter(|name| own(name) && runs(name)).map(|name| (name, None)).collect()
+    // The launcher makes this file at the start and it is written at the end. Everybody can see
+    // its time, and the record is not for all.
+    let made = |name: &str| {
+        let made = std::fs::metadata(format!("{HANDOVER}/{name}.end")).and_then(|file| file.modified()).ok()?;
+        Some(made.duration_since(UNIX_EPOCH).ok()?.as_secs())
+    };
+    let running = names.filter(|name| own(name) && runs(name));
+    running
+        .map(|name| {
+            let since = made(&name);
+            (name, since)
+        })
+        .collect()
 }
 
 /// The name of `program`, a name or a path.

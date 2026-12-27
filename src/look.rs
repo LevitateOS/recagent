@@ -20,6 +20,7 @@ use std::path::Path;
 use crate::agents::Copy;
 use crate::launch::{no, Answer};
 use crate::mark::{account, group_id, MARK_GROUP};
+use crate::system::has_systemd;
 use crate::walls::is_kept_from;
 
 /// The one folder on no disk that is the agent program's own.
@@ -60,6 +61,8 @@ const WALLS: &[&str] = &[
     "SystemCallErrorNumber=EPERM",
     // This computer's own addresses, the outer ones too, are all reached through `lo`.
     "RestrictNetworkInterfaces=~lo",
+    // The kernel hands what goes to a group of listeners to those on this computer too.
+    "IPAddressDeny=multicast",
     "ProtectKernelTunables=yes",
     "ProtectKernelModules=yes",
     "ProtectKernelLogs=yes",
@@ -104,6 +107,10 @@ pub fn check(home: &CStr, other: Option<libc::pid_t>) -> Result<(), &'static str
     let groups = status.lines().find_map(|line| line.strip_prefix("Groups:"));
     let fails = |path: &str| fs::symlink_metadata(path).is_err();
     let silent = |own: &str, to: &str| UdpSocket::bind(own).and_then(|socket| socket.send_to(b"?", to)).is_err();
+    let mut pair = [0; 2];
+    // SAFETY: `pair` has room for the two descriptors.
+    let paired = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) } == 0;
+    let broadcasts = UdpSocket::bind("0.0.0.0:0").is_ok_and(|socket| socket.set_broadcast(true).is_ok());
     // SAFETY: none of these calls touches memory but `home`, which is a C string. The socket, if
     // there is one, is closed when this process gives up.
     let (first, socket, socket_error, home_error, namespace) = unsafe {
@@ -120,6 +127,8 @@ pub fn check(home: &CStr, other: Option<libc::pid_t>) -> Result<(), &'static str
         (other.map_or(first, is_kept_from), if other.is_none() { "it could see other processes" } else { "it could reach into other processes" }),
         (socket < 0 && socket_error == Some(libc::EAFNOSUPPORT), "it could reach other programs through a socket"),
         (other.is_some() || (silent("0.0.0.0:0", "127.0.0.1:9") && silent("[::]:0", "[::1]:9")), "it could reach this computer's own network services"),
+        // Without systemd no wall stands in front of the groups of listeners.
+        (!paired && !broadcasts && (!has_systemd() || silent("0.0.0.0:0", "239.255.255.250:9")), "it could send to other programs by a pair of sockets or to the whole network"),
         (home_error == Some(libc::EROFS), "it could write in the home folder"),
         (fails("/run/dbus") && fails("/run/user") && fails("/run/recagent"), "it could see the folders of running services"),
     ];

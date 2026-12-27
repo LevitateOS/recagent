@@ -42,8 +42,29 @@ static SENDING: AtomicU32 = AtomicU32::new(0);
 
 enum News {
     Event(String),
-    Asked(UnixStream, u32, Ask),
+    Asked(Client, u32, Ask),
     Ended(u32),
+}
+
+/// A connection to the rules' socket. It counts as one of its account's until it is closed,
+/// which the order of the fields has done first.
+struct Client {
+    stream: UnixStream,
+    _counted: Counted,
+}
+
+/// One of [`MOST_CLIENTS`] of the account `uid`.
+struct Counted {
+    open: Arc<Mutex<HashMap<u32, usize>>>,
+    uid: u32,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        if let Some(own) = self.open.lock().unwrap_or_else(PoisonError::into_inner).get_mut(&self.uid) {
+            *own -= 1;
+        }
+    }
 }
 
 struct Waiting {
@@ -63,6 +84,8 @@ struct Watcher {
     running: HashMap<u32, String>,
     boot: String,
     listens: bool,
+    /// When an account was told that its rules could not be written. It cannot be kept on disk.
+    unsaved: HashMap<u32, u64>,
     news: Sender<News>,
 }
 
@@ -89,7 +112,7 @@ fn watch(socket: Option<RawFd>) -> io::Result<()> {
     socket.set_nonblocking(false)?;
     let (news, hear) = mpsc::channel();
     let mut watcher =
-        Watcher { sets: rules::load()?, waiting: Vec::new(), running: HashMap::new(), boot: record::boot()?, listens: false, news };
+        Watcher { sets: rules::load()?, waiting: Vec::new(), running: HashMap::new(), boot: record::boot()?, listens: false, unsaved: HashMap::new(), news };
     for (uid, set) in &watcher.sets {
         if let Err(why) = set {
             eprintln!("the rules of uid {uid} cannot be read, so none of them starts anything: {why}");
@@ -106,7 +129,9 @@ impl Watcher {
         loop {
             self.forget_gone();
             let next = self.start_due();
-            if !self.sets.is_empty() && !self.listens {
+            // Rules that are off count: what happens while they are must be known as old later.
+            let has_rules = self.sets.values().any(|set| set.as_ref().is_ok_and(|set| !set.rules.is_empty()));
+            if has_rules && !self.listens {
                 self.listens = true;
                 let to = self.news.clone();
                 thread::spawn(move || listen(&to));
@@ -183,7 +208,9 @@ impl Watcher {
     fn start_due(&mut self) -> Option<Duration> {
         let now = now();
         for mut one in std::mem::take(&mut self.waiting) {
-            if one.not_before > now || self.running.contains_key(&one.uid) {
+            // Further ahead than its pause: the clock was set back since, so it is asked again.
+            let early = one.not_before > now && one.not_before <= now + self.pause(&one);
+            if early || self.running.contains_key(&one.uid) {
                 self.waiting.push(one);
                 continue;
             }
@@ -200,6 +227,13 @@ impl Watcher {
         waits.map(|one| Duration::from_secs(one.not_before.saturating_sub(now).max(1))).min()
     }
 
+    /// The shortest time between two starts of the rule that waits, in seconds.
+    fn pause(&self, one: &Waiting) -> u64 {
+        let set = self.sets.get(&one.uid).and_then(|set| set.as_ref().ok());
+        let kept = set.and_then(|set| set.rules.iter().find(|kept| kept.rule.name == one.name));
+        kept.map_or(0, |kept| kept.rule.pause_minutes * 60)
+    }
+
     /// Starts the agent of one rule, or says when it may.
     fn start(&mut self, one: &Waiting, now: u64) -> Result<Option<u64>, String> {
         let uid = one.uid;
@@ -207,6 +241,13 @@ impl Watcher {
         let mut set = set.clone();
         if let Some(why) = power::refusal(uid, false).or(set.off.then(|| "the rules are off".to_owned())) {
             return Err(why);
+        }
+        // Written at once: a start that stayed ahead of the clock would count as one of now each
+        // time it is looked at, and the rule would wait until the clock had caught up.
+        if set.rules.iter().any(|kept| kept.rule.name == one.name && kept.starts.iter().any(|&start| start > now)) {
+            set.rules.iter_mut().for_each(|kept| recent(kept, now));
+            // When it cannot be written, the start below says so.
+            let _ = self.keep(uid, set.clone());
         }
         let account = set.account.clone();
         let Some(kept) = set.rules.iter_mut().find(|kept| kept.rule.name == one.name) else { return Err("the rule is gone".to_owned()) };
@@ -230,9 +271,12 @@ impl Watcher {
             // Said once a day, however often it happens.
             if kept.told + DAY <= now || kept.told > now {
                 kept.told = now;
-                self.keep(uid, set)?;
                 let text = format!("Rule {}: {}, and no AI was started. {why}", one.name, one.event.words);
-                thread::spawn(move || tell(&account, &text));
+                let kept = self.keep(uid, set);
+                if kept.is_ok() || self.first_unsaved(uid, now) {
+                    thread::spawn(move || tell(&account, &text));
+                }
+                kept?;
             }
             return Err(why);
         }
@@ -251,11 +295,27 @@ impl Watcher {
         }
         let rule = kept.rule.clone();
         // On the disk before the start, so no restart forgets that it counts.
-        self.keep(uid, set)?;
+        if let Err(error) = self.keep(uid, set) {
+            // A message needs no room on the disk.
+            if self.first_unsaved(uid, now) {
+                let text = format!("Rule {}: {}, and no AI was started. {error}", one.name, one.event.words);
+                thread::spawn(move || tell(&account, &text));
+            }
+            return Err(error);
+        }
         self.running.insert(uid, rule.name.clone());
         let (event, news) = (one.event.clone(), self.news.clone());
         thread::spawn(move || run(uid, &account, &rule, &event, &news));
         Ok(None)
+    }
+
+    /// Whether the account has not been told for a day that its rules cannot be written.
+    fn first_unsaved(&mut self, uid: u32, now: u64) -> bool {
+        let first = self.unsaved.get(&uid).is_none_or(|&told| told + DAY <= now || told > now);
+        if first {
+            self.unsaved.insert(uid, now);
+        }
+        first
     }
 
     fn keep(&mut self, uid: u32, set: Set) -> Result<(), String> {
@@ -270,7 +330,7 @@ impl Watcher {
 
     // ------------------------------------------------------------ a question
 
-    fn answer(&mut self, client: UnixStream, peer: u32, ask: Ask) {
+    fn answer(&mut self, client: Client, peer: u32, ask: Ask) {
         let said = self.decide(peer, ask);
         thread::spawn(move || {
             let (mut said, message) = match said {
@@ -296,9 +356,11 @@ impl Watcher {
                     ),
                 };
             }
+            // All of it, or the thread would take the stream alone and leave the count behind.
+            let client = client;
             // A client that is gone needs no answer.
-            let _ = client.set_write_timeout(Some(PATIENCE));
-            let _ = serde_json::to_vec(&said).map(|text| (&client).write_all(&text));
+            let _ = client.stream.set_write_timeout(Some(PATIENCE));
+            let _ = serde_json::to_vec(&said).map(|text| (&client.stream).write_all(&text));
         });
     }
 
@@ -505,8 +567,11 @@ fn run(uid: u32, account: &str, rule: &Rule, event: &Event, news: &Sender<News>)
     let began = Instant::now();
     let program = rule.arguments().first().map(|name| crate::list::plain(name)).unwrap_or_default();
     let mut first = None;
-    let result = run_agent(uid, rule, event, || {
-        let text = format!("Rule {}: {}. {program} is being started{}.", rule.name, event.words, if rule.may == May::Fix { " with root" } else { ", to look only" });
+    let result = run_agent(uid, rule, event, |changed| {
+        let mut text = format!("Rule {}: {}. {program} is being started{}.", rule.name, event.words, if rule.may == May::Fix { " with root" } else { ", to look only" });
+        if !changed.is_empty() {
+            text += &format!(" Not as this release ships them: {}", changed.join(" "));
+        }
         let account = account.to_owned();
         first = Some(thread::spawn(move || tell(&account, &text)));
     });
@@ -536,7 +601,7 @@ fn run(uid: u32, account: &str, rule: &Rule, event: &Event, news: &Sender<News>)
     tell(account, &text);
 }
 
-fn run_agent(uid: u32, rule: &Rule, event: &Event, started: impl FnOnce()) -> launch::Answer<u8> {
+fn run_agent(uid: u32, rule: &Rule, event: &Event, started: impl FnOnce(&[&str])) -> launch::Answer<u8> {
     let Some(account) = account(uid) else { return launch::no("The account does not exist.") };
     let args = rule.arguments().into_iter().map(std::ffi::CString::new).collect::<Result<Vec<_>, _>>();
     let args = launch::because(args.map_err(io::Error::other), "The command could not be used")?;
@@ -558,8 +623,8 @@ fn run_agent(uid: u32, rule: &Rule, event: &Event, started: impl FnOnce()) -> la
         longest: Some(Duration::from_secs(rule.longest_minutes * 60)),
         by: By::Rule { rule: &rule.name, event: &event.json },
     };
-    launch::start(order, |mut systemd_run, _, _, _| {
-        started();
+    launch::start(order, |mut systemd_run, _, changed, _| {
+        started(changed);
         let mut child = systemd_run.spawn()?;
         // The command holds the agent's streams.
         drop(systemd_run);
@@ -603,13 +668,9 @@ fn log(name: &str) -> io::Result<OwnedFd> {
     /// What one line of BusyBox's syslogd has room for.
     const LONGEST: usize = 800;
     let (reader, writer) = io::pipe()?;
-    let syslog = if system::is_container() {
-        None
-    } else {
-        let socket = UnixDatagram::unbound()?;
-        socket.connect("/dev/log")?;
-        Some(socket)
-    };
+    // Not connected, so that a log that is down holds up no start, and one that is started again
+    // gets the lines that follow.
+    let syslog = if system::is_container() { None } else { Some(UnixDatagram::unbound()?) };
     let name = name.to_owned();
     thread::spawn(move || {
         let mut lines = BufReader::new(reader);
@@ -618,7 +679,11 @@ fn log(name: &str) -> io::Result<OwnedFd> {
             let text: String = String::from_utf8_lossy(&line).trim_end().chars().map(|letter| if letter.is_control() { ' ' } else { letter }).collect();
             match &syslog {
                 // user.info
-                Some(syslog) if !text.is_empty() => drop(syslog.send(format!("<14>{name}: {text}").as_bytes())),
+                Some(syslog) if !text.is_empty() => {
+                    if syslog.send_to(format!("<14>{name}: {text}").as_bytes(), "/dev/log").is_err() {
+                        eprintln!("{name}: {text}");
+                    }
+                }
                 None if !text.is_empty() => eprintln!("{name}: {text}"),
                 _ => {}
             }
@@ -803,23 +868,19 @@ fn serve(socket: &UnixListener, to: &Sender<News>) {
             }
         };
         let Ok(peer) = wire::peer(&client) else { continue };
-        let count = |by: isize| {
+        {
             let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
             let own = open.entry(peer.uid).or_default();
-            *own = own.saturating_add_signed(by);
-            *own
-        };
-        if count(1) > MOST_CLIENTS {
-            count(-1);
-            continue;
-        }
-        let (to, open) = (to.clone(), open.clone());
-        thread::spawn(move || {
-            if let Some(ask) = question(&client) {
-                let _ = to.send(News::Asked(client, peer.uid, ask));
+            if *own >= MOST_CLIENTS {
+                continue;
             }
-            if let Some(own) = open.lock().unwrap_or_else(PoisonError::into_inner).get_mut(&peer.uid) {
-                *own -= 1;
+            *own += 1;
+        }
+        let client = Client { stream: client, _counted: Counted { open: open.clone(), uid: peer.uid } };
+        let to = to.clone();
+        thread::spawn(move || {
+            if let Some(ask) = question(&client.stream) {
+                let _ = to.send(News::Asked(client, peer.uid, ask));
             }
         });
     }

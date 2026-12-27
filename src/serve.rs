@@ -10,10 +10,11 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::unit::{blocked, can_have_groups, end_with, keep};
+use crate::unit::{self, blocked, can_have_groups, end_with, keep};
 use crate::wire::{self, checked};
 use crate::{rules, system};
 
@@ -35,6 +36,8 @@ const LONGEST_STOP: Duration = Duration::from_secs(180);
 /// How long to wait before a watcher that failed is started again.
 const AGAIN: Duration = Duration::from_secs(10);
 /// How long the AIs get to end when this does.
+const PROMISED: Duration = Duration::from_secs(10);
+/// How long this takes to end at most.
 const ENDING: Duration = Duration::from_secs(12);
 /// What Podman ends a container with that has `--systemd=always`: SIGRTMIN+3.
 const POWER_OFF: libc::c_int = 37;
@@ -134,7 +137,9 @@ fn serve() -> io::Result<()> {
 }
 
 fn has_rules() -> bool {
-    fs::read_dir("/var/lib/recagent/rules").is_ok_and(|mut entries| entries.next().is_some())
+    // A draft that was left behind is no rule.
+    let is_rules = |entry: fs::DirEntry| entry.file_name().as_encoded_bytes().ends_with(b".json");
+    fs::read_dir("/var/lib/recagent/rules").is_ok_and(|entries| entries.flatten().any(is_rules))
 }
 
 /// Takes one connection and starts a launcher with it, unless its account has `most` already.
@@ -187,18 +192,42 @@ fn collect(children: &mut HashMap<libc::pid_t, What>) -> Vec<(What, bool)> {
     }
 }
 
-/// Ends the AIs, and waits for them.
+/// Ends the AIs, and waits for them. The watcher goes first, so that no rule starts another one or
+/// tells the person of this end. The launchers go last: they write down how each one ended.
 fn end(mut children: HashMap<libc::pid_t, What>) -> io::Result<()> {
+    let until = Instant::now() + ENDING;
+    let marks = || -> Vec<PathBuf> {
+        let slices = ["agent.slice", crate::mark::LOOK_SLICE].map(|slice| fs::read_dir(format!("/sys/fs/cgroup/{slice}")));
+        let units = slices.into_iter().flatten().flatten().flatten();
+        units.map(|unit| unit.path()).filter(|unit| unit.is_dir()).collect()
+    };
+    for (pid, _) in children.iter().filter(|(_, what)| **what == What::Watcher) {
+        // SAFETY: the call touches no memory, and the child is not reaped yet.
+        unsafe { libc::kill(*pid, libc::SIGTERM) };
+    }
+    let running = marks();
+    for mark in &running {
+        unit::send(mark, 0, false);
+    }
+    let kill = Instant::now() + PROMISED;
+    while Instant::now() < kill && !marks().is_empty() {
+        collect(&mut children);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for mark in marks() {
+        let _ = fs::write(mark.join("cgroup.kill"), "1");
+    }
+    // A moment to write it down.
+    let written = Instant::now() + Duration::from_secs(1);
+    while !running.is_empty() && Instant::now() < written && !children.is_empty() {
+        collect(&mut children);
+        std::thread::sleep(Duration::from_millis(50));
+    }
     for pid in children.keys() {
         // SAFETY: the call touches no memory, and the child is not reaped yet.
         unsafe { libc::kill(*pid, libc::SIGTERM) };
     }
-    let until = Instant::now() + ENDING;
-    let marks = || ["agent.slice", crate::mark::LOOK_SLICE].iter().any(|slice| {
-        let units = fs::read_dir(format!("/sys/fs/cgroup/{slice}")).into_iter().flatten().flatten();
-        units.into_iter().any(|unit| unit.path().is_dir())
-    });
-    while Instant::now() < until && (!children.is_empty() || marks()) {
+    while Instant::now() < until && (!children.is_empty() || !marks().is_empty()) {
         collect(&mut children);
         std::thread::sleep(Duration::from_millis(50));
     }

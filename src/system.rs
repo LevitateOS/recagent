@@ -17,13 +17,14 @@ pub enum System {
 pub const CONTAINER_ACCOUNT: &CStr = c"acorn";
 
 /// The folders are root's, made by the init before anybody can sign in. The walls of `look` hide
-/// /run, so systemd is known by its program too.
+/// /run, so systemd is known by its program too, and AcornOS by recagent's service, which the
+/// container does not have.
 pub fn system() -> System {
     static SYSTEM: OnceLock<System> = OnceLock::new();
     *SYSTEM.get_or_init(|| {
         if Path::new("/run/systemd/system").is_dir() || Path::new("/usr/lib/systemd/systemd").exists() {
             System::Systemd
-        } else if Path::new("/run/openrc").is_dir() {
+        } else if Path::new("/run/openrc").is_dir() || Path::new("/etc/init.d/recagent").exists() {
             System::Openrc
         } else {
             System::Container

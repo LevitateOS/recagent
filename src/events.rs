@@ -154,9 +154,9 @@ pub fn service_name(name: &str) -> Option<String> {
     (!name.starts_with('-')).then_some(whole)
 }
 
-/// A mount point that reads as nothing else.
+/// A mount point that reads as nothing else. recmcp writes `?` for every other character.
 pub fn mount(path: &str) -> Option<()> {
-    only(path, 256, b"/._-+@:").filter(|()| path.starts_with('/'))
+    only(path, 256, b"/._-+@:?").filter(|()| path.starts_with('/'))
 }
 
 fn time(text: &str) -> Option<()> {

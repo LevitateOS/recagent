@@ -192,6 +192,8 @@ is new on the ledger, with the service of a new timer. A sudo that was killed is
 closed by the next one, by the end of the mark or by the stop. Whatever goes wrong
 there, sudo goes on.
 
+The ledger is discarded once another account has its number.
+
 It goes by time, not by who asked systemd:
 
 - What anybody else starts while the AI has a sudo open counts as the AI's. A
@@ -321,6 +323,8 @@ The commands, their words and what they do are the same on AcornOS and in AcornO
   (Linux 6.12 or newer) take the place of the process namespace, and network services in
   the container itself can be reached.
 - `recmcp events` runs as the account `recagent-events`.
+- On AcornOS each `sudo` in a mark leaves a line `recagent: sudo of NAME in UNIT` in
+  `/var/log/messages`.
 - What the agent of a rule says is in `/var/log/messages` on AcornOS, and in `podman
   logs acornoci`.
 - A container can have one event, `disk_nearly_full`. It has to be made for recagent:
@@ -343,7 +347,8 @@ program of `acorn` can take over a marked AI and with it root of the container.
 
 When the person's AI is stopped, the sentence of `recagent list` that says so,
 each time. Then one line for each program that was started as the person's AI
-since they last saw it. Nothing when there is neither.
+since they last saw it, and after them the files of sudo that the last of these starts did not find
+as the release ships them. Nothing when there is neither a stop nor a start.
 `/etc/profile.d/recagent-notice.sh` runs it in interactive shells, with `--starts`,
 which leaves the stop out, in those that are no login shell, and `/etc/xdg/autostart/recagent-notice.desktop` with
 `--desktop`, through `notify-send`, where that is installed; a notification that

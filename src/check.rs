@@ -7,10 +7,11 @@
 //! systemd (`recagent::ledger`). Their answer decides nothing.
 
 use std::io::{self, Write};
+use std::os::unix::net::UnixDatagram;
 use std::process::ExitCode;
 
-use recagent::mark::{group_id, is_admin, mark_owner, ptrace_is_limited, same_namespace, MARK_GROUP};
-use recagent::system::is_container;
+use recagent::mark::{account_name, group_id, is_admin, mark_owner, ptrace_is_limited, same_namespace, MARK_GROUP};
+use recagent::system::{is_container, system, System};
 use recagent::{ledger, power};
 
 fn main() -> ExitCode {
@@ -30,7 +31,7 @@ fn main() -> ExitCode {
         // Of any account's mark, and for root too: root in a mark may call sudo again, and
         // that call must skip pam_systemd as well, or its root process leaves the mark.
         Some("session") => caller_mark().is_some(),
-        Some("opened") => note(ledger::opened),
+        Some("opened") => note(opened),
         Some("closed") => note(ledger::closed),
         _ => false,
     };
@@ -53,6 +54,33 @@ fn may_become_root() -> bool {
         && (is_container() || ptrace_is_limited())
         && is_admin(uid)
         && power::is_on(uid).unwrap_or(false)
+}
+
+/// A sudo in a mark of `uid` opens its session.
+fn opened(uid: u32) -> io::Result<()> {
+    if system() == System::Openrc {
+        log(uid);
+    }
+    ledger::opened(uid)
+}
+
+/// journald names the unit on every line by itself; the syslog of AcornOS does not, so this says
+/// which AI the sudo is of. Whatever goes wrong, sudo goes on.
+fn log(uid: u32) {
+    let Ok(cgroups) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return;
+    };
+    let unit = cgroups.trim_end().rsplit('/').next().unwrap_or_default();
+    // authpriv.info
+    let line = format!(
+        "<86>recagent: sudo of {} in {unit} (process {})",
+        account_name(uid),
+        std::os::unix::process::parent_id()
+    );
+    let _ = UnixDatagram::unbound().and_then(|log| {
+        log.set_nonblocking(true)?;
+        log.send_to(line.as_bytes(), "/dev/log")
+    });
 }
 
 /// Has the ledger of the caller's mark note this sudo.

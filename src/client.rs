@@ -765,6 +765,8 @@ struct Terminal {
     output: File,
     /// How it was before this command changed it.
     before: Option<libc::termios>,
+    /// Standard output goes elsewhere, perhaps to another program that writes to this terminal.
+    piped: bool,
 }
 
 impl Terminal {
@@ -776,7 +778,7 @@ impl Terminal {
         let input = if terminals[0] { duplicate(0) } else { own.as_ref().and_then(|own| own.try_clone().ok()) };
         // Standard input may be open for reading alone.
         let output = if named == 0 { own.or_else(|| duplicate(0)) } else { duplicate(named) }?;
-        Some(Self { input, output, before: None })
+        Some(Self { input, output, before: None, piped: !terminals[1] })
     }
 
     fn size(&self) -> (u16, u16) {
@@ -807,6 +809,10 @@ impl Terminal {
             let before = *self.before.get_or_insert(modes);
             modes = before;
             libc::cfmakeraw(&mut modes);
+            // What that other program writes keeps its line ends.
+            if self.piped {
+                modes.c_oflag = before.c_oflag;
+            }
             libc::tcsetattr(fd, libc::TCSADRAIN, &modes);
         }
     }

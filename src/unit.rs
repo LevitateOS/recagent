@@ -278,7 +278,7 @@ fn processes(group: &Path) -> Vec<libc::pid_t> {
 
 /// SIGTERM and SIGHUP, as systemd sends them, to all of the group, and to the program when it
 /// has left.
-fn send(group: &Path, child: libc::pid_t, runs: bool) {
+pub fn send(group: &Path, child: libc::pid_t, runs: bool) {
     let mut all = processes(group);
     if runs && !all.contains(&child) {
         all.push(child);
@@ -428,12 +428,18 @@ fn another_process(uid: u32) -> io::Result<Other> {
 // ---------------------------------------------------------------- another account
 
 /// Has `command`, a program of root's, run without root's rights over the system, and end with
-/// this process or after `seconds`.
+/// this process or after `seconds`. Outside a container, which cannot give it that, it also has
+/// the file system read-only.
 pub fn without_rights(command: &mut Command, seconds: u32) {
     let parent = std::process::id();
+    let read_only = !is_container();
     // SAFETY: the closure makes system calls alone, on numbers it owns.
     unsafe {
         command.pre_exec(move || {
+            if read_only {
+                checked(libc::unshare(libc::CLONE_NEWNS))?;
+                walls::read_only()?;
+            }
             walls::drop_capabilities()?;
             checked(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0, 0, 0))?;
             libc::alarm(seconds);

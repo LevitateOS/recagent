@@ -23,7 +23,8 @@ use std::process::ExitCode;
 
 use recagent::exec::{become_program, is_there};
 use recagent::mark::account;
-use recagent::{agents, look, power};
+use recagent::system::has_systemd;
+use recagent::{agents, look, power, walls};
 use recagent::wire::{checked, Header, Request, HANDOVER, HEADER};
 
 fn main() -> ExitCode {
@@ -75,6 +76,12 @@ fn look(agent: &str, other: Option<libc::pid_t>) -> (u8, String) {
     let Some(account) = account(unsafe { libc::getuid() }) else {
         return (125, "this account does not exist".to_owned());
     };
+    // Without systemd this is part of the walls that are there already.
+    if has_systemd() {
+        if let Err(error) = walls::close_ways_out() {
+            return (125, format!("the walls of `look` could not be made ({error}), so nothing was started"));
+        }
+    }
     if let Err(why) = look::check(&account.home, other) {
         return (125, format!("the walls of `look` do not hold on this system ({why}), so nothing was started"));
     }
