@@ -4,10 +4,12 @@
 //! which is no service: the stop names it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
-use std::hash::{DefaultHasher, Hasher};
 use std::path::PathBuf;
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 use crate::system::{system, System};
 use crate::systemd::ask;
@@ -69,9 +71,12 @@ pub fn jobs() -> BTreeMap<String, String> {
     });
     let files = scripts.chain([CRONTAB.to_owned()]).filter(|path| fs::metadata(path).is_ok_and(|about| about.is_file()));
     let print = |path: String| {
-        let mut hasher = DefaultHasher::new();
-        hasher.write(&fs::read(&path).ok()?);
-        Some((path, format!("{:x}", hasher.finish())))
+        let digest = Sha256::digest(fs::read(&path).ok()?);
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        Some((path, hex))
     };
     files.filter_map(print).collect()
 }
