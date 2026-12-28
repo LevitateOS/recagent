@@ -57,11 +57,7 @@ fn look() -> io::Result<System> {
     if !has_systemd() {
         return Ok(System { running: openrc::running(), files: openrc::files(), jobs: openrc::jobs() });
     }
-    let kinds = format!("--type={}", KINDS.join(","));
-    let (good, text) = systemctl(&["list-units", "--plain", "--no-legend", "--no-pager", "--full", &kinds], PATIENCE)?;
-    if !good {
-        return Err(io::Error::other("systemctl list-units failed"));
-    }
+    let text = list_units(&[])?;
     // The name, whether it is loaded, and its state.
     let running = text.lines().filter_map(|line| {
         let mut words = line.split_whitespace();
@@ -69,6 +65,14 @@ fn look() -> io::Result<System> {
         (words.nth(1)? != "failed").then(|| name.to_owned())
     });
     Ok(System { running: running.collect(), files: files(), jobs: BTreeMap::new() })
+}
+
+/// A line for each unit of [`KINDS`] that `systemctl list-units` shows with `options`.
+fn list_units(options: &[&str]) -> io::Result<String> {
+    let kinds = format!("--type={}", KINDS.join(","));
+    let args = [&["list-units", "--plain", "--no-legend", "--no-pager", "--full", &kinds], options].concat();
+    let (good, text) = systemctl(&args, PATIENCE)?;
+    if good { Ok(text) } else { Err(io::Error::other("systemctl list-units failed")) }
 }
 
 fn files() -> BTreeSet<String> {
@@ -352,8 +356,9 @@ pub fn stop(uid: u32) -> Stopped {
         })
     };
     let (started, filed) = (ledger(STARTED), ledger(FILED));
+    let over = over(&started, &filed);
     // A template stands for the units made from it.
-    let names: Vec<String> = started.union(&filed).map(|unit| unit.replace("@.", "@*.")).collect();
+    let names: Vec<String> = started.union(&filed).filter(|unit| !over.contains(*unit)).map(|unit| unit.replace("@.", "@*.")).collect();
     if has_systemd() {
         stop_units(&names, &filed, &mut stopped);
     } else {
@@ -391,6 +396,24 @@ pub fn stop(uid: u32) -> Stopped {
         }
     }
     stopped
+}
+
+/// Those of `started` that ended and cannot come back: scopes and the `run-` units of systemd-run
+/// that systemd no longer has. They have no file, so they are no second name of another unit
+/// either. Each change through recmcp can leave one on the ledger, and systemctl looks each name
+/// up by itself: a few hundred take longer than it may, and then nothing would be stopped.
+fn over(started: &BTreeSet<String>, filed: &BTreeSet<String>) -> BTreeSet<String> {
+    let once = |unit: &&String| (unit.starts_with("run-") || unit.ends_with(".scope")) && !filed.contains(*unit);
+    let mut over: BTreeSet<String> = started.iter().filter(once).cloned().collect();
+    if !has_systemd() || over.is_empty() {
+        return BTreeSet::new();
+    }
+    // Also those that wait, as the service of a timer does. When this fails, all are asked about.
+    let Ok(there) = list_units(&["--all"]) else { return BTreeSet::new() };
+    for unit in there.lines().filter_map(|line| line.split_whitespace().next()) {
+        over.remove(unit);
+    }
+    over
 }
 
 fn stop_units(names: &[String], filed: &BTreeSet<String>, stopped: &mut Stopped) {
