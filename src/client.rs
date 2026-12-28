@@ -297,12 +297,12 @@ fn lacks(uid: u32, program: &str) -> bool {
     if !system::has_systemd() {
         let mut look = Command::new(launch::START);
         look.env_clear().args(["--find", program]).stdin(Stdio::null()).stderr(Stdio::null());
-        look.current_dir(OsString::from_vec(account.home.to_bytes().to_vec()));
         look.envs(agents::environment(&account).into_iter().filter_map(|entry| {
             let (name, value) = entry.to_str().ok()?.split_once('=')?;
             Some((name.to_owned(), value.to_owned()))
         }));
-        return unit::as_account(&mut look, uid, Some(10)).is_ok() && look.output().is_ok_and(|said| said.status.success() && said.stdout == b"missing\n");
+        return unit::as_account(&mut look, uid, Some(account.home), Some(10)).is_ok()
+            && look.output().is_ok_and(|said| said.status.success() && said.stdout == b"missing\n");
     }
     let mut look = Command::new("/usr/bin/systemd-run");
     look.env_clear()

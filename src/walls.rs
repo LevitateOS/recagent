@@ -114,7 +114,7 @@ pub fn build(account: &Account, uid: u32) -> io::Result<()> {
 
     // With a key it could go to another computer, and from there back to this one.
     let keys = PathBuf::from(std::ffi::OsStr::from_bytes(account.home.to_bytes())).join(".ssh");
-    match fs::metadata(&keys) {
+    match fs::symlink_metadata(&keys) {
         Ok(about) if about.is_dir() => empty(&keys, LOCKED | libc::MS_RDONLY, "mode=0000")?,
         Ok(_) => put(&taken(Path::new("/dev/null"))?, &keys)?,
         Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
@@ -132,8 +132,25 @@ pub fn build(account: &Account, uid: u32) -> io::Result<()> {
 
 // ---------------------------------------------------------------- rights
 
-/// No program this process becomes can have a right of root's again.
-pub fn drop_capabilities() -> io::Result<()> {
+/// Drops bounding and ambient capabilities and locks `SECBIT_NOROOT` while `CAP_SETPCAP` is still
+/// held. Call [`clear_capabilities`] after any `setresuid`/`setresgid` transition to zero
+/// effective, permitted, and inheritable sets.
+pub fn drop_bounding_capabilities() -> io::Result<()> {
+    const SECBIT_NOROOT: libc::c_ulong = 1 << 0;
+    const SECBIT_NOROOT_LOCKED: libc::c_ulong = 1 << 1;
+    // SAFETY: the calls touch no memory.
+    unsafe {
+        let cur = libc::prctl(libc::PR_GET_SECUREBITS, 0, 0, 0, 0);
+        if cur >= 0 {
+            let want = (cur as libc::c_ulong) | SECBIT_NOROOT | SECBIT_NOROOT_LOCKED;
+            match checked(libc::prctl(libc::PR_SET_SECUREBITS, want, 0, 0, 0)) {
+                Err(error) if error.raw_os_error() == Some(libc::EPERM) => {}
+                other => {
+                    other?;
+                }
+            }
+        }
+    }
     for capability in 0..64 as libc::c_ulong {
         // SAFETY: the call touches no memory.
         match checked(unsafe { libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0) }) {
@@ -144,6 +161,36 @@ pub fn drop_capabilities() -> io::Result<()> {
     }
     // SAFETY: the call touches no memory.
     checked(unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong, 0, 0, 0) }).map(|_| ())
+}
+
+/// Zeroes effective, permitted, and inheritable capability sets so nothing can be inherited across
+/// `execve` (including for UID 0).
+pub fn clear_capabilities() -> io::Result<()> {
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    let data = [
+        CapData { effective: 0, permitted: 0, inheritable: 0 },
+        CapData { effective: 0, permitted: 0, inheritable: 0 },
+    ];
+    // SAFETY: `hdr` and `data` match the kernel `_LINUX_CAPABILITY_VERSION_3` ABI and outlive the call.
+    answer(unsafe { libc::syscall(libc::SYS_capset, &raw const hdr, data.as_ptr()) }).map(|_| ())
+}
+
+/// No program this process becomes can have a right of root's again.
+pub fn drop_capabilities() -> io::Result<()> {
+    drop_bounding_capabilities()?;
+    clear_capabilities()
 }
 
 // ---------------------------------------------------------------- system calls
@@ -211,6 +258,12 @@ pub fn close_calls(scoped: bool) -> io::Result<()> {
         is(libc::AF_INET6 as u32, 2, 0),
         is(libc::AF_NETLINK as u32, 1, 0),
         refuse(libc::EAFNOSUPPORT),
+        end(libc::SECCOMP_RET_ALLOW),
+        // Allow personality(0xffffffff) queries, refuse any personality change.
+        is(libc::SYS_personality as u32, 0, 4),
+        load(16),
+        is(0xffff_ffff, 1, 0),
+        refuse(libc::EPERM),
         end(libc::SECCOMP_RET_ALLOW),
     ];
     rules.extend(ways_out());
@@ -350,11 +403,55 @@ pub fn close_loopback(group: &Path) -> io::Result<()> {
     let step = |code: u8, registers: u8, distance: i16, number: i32| -> u64 {
         u64::from(code) | u64::from(registers) << 8 | u64::from(distance as u16) << 16 | u64::from(number as u32) << 32
     };
+    // Drop loopback (`ifindex == 1`), IPv4 multicast (`224.0.0.0/4`), and IPv6 multicast (`ff00::/8`).
     let steps = [
-        // r2 = packet->ifindex, 40 bytes into `struct __sk_buff`. `lo` is always 1.
-        step(0x61, 0x12, 40, 0),
+        //  0: r6 = r1 (__sk_buff *)
+        step(0xbf, 0x16, 0, 0),
+        //  1: r2 = packet->ifindex, 40 bytes into `struct __sk_buff`. `lo` is always 1.
+        step(0x61, 0x62, 40, 0),
+        //  2: if r2 == 1 goto drop (30)
+        step(0x15, 0x02, 27, 1),
+        //  3: *(u32*)(r10 - 4) = 0
+        step(0x62, 0x0a, -4, 0),
+        //  4: r2 = packet->protocol, 16 bytes into `struct __sk_buff` (network byte order)
+        step(0x61, 0x62, 16, 0),
+        //  5: if r2 == htons(ETH_P_IP) goto ipv4 (8)
+        step(0x15, 0x02, 2, 0x0008),
+        //  6: if r2 == htons(ETH_P_IPV6) goto ipv6 (19)
+        step(0x15, 0x02, 12, 0xdd86),
+        //  7: goto allow (28)
+        step(0x05, 0x00, 20, 0),
+        //  8: ipv4: call bpf_skb_load_bytes(skb, 16, fp - 4, 1) (IPv4 dst first octet)
+        step(0xbf, 0x61, 0, 0),
+        step(0xb7, 0x02, 0, 16),
+        step(0xbf, 0xa3, 0, 0),
+        step(0x07, 0x03, 0, -4),
+        step(0xb7, 0x04, 0, 1),
+        step(0x85, 0x00, 0, 26),
+        // 14: if r0 != 0 goto allow (28)
+        step(0x55, 0x00, 13, 0),
+        // 15: r2 = *(u8*)(r10 - 4); if (r2 & 0xf0) == 0xe0 goto drop (30)
+        step(0x71, 0xa2, -4, 0),
+        step(0x57, 0x02, 0, 0xf0),
+        step(0x15, 0x02, 12, 0xe0),
+        // 18: goto allow (28)
+        step(0x05, 0x00, 9, 0),
+        // 19: ipv6: call bpf_skb_load_bytes(skb, 24, fp - 4, 1) (IPv6 dst first octet)
+        step(0xbf, 0x61, 0, 0),
+        step(0xb7, 0x02, 0, 24),
+        step(0xbf, 0xa3, 0, 0),
+        step(0x07, 0x03, 0, -4),
+        step(0xb7, 0x04, 0, 1),
+        step(0x85, 0x00, 0, 26),
+        // 25: if r0 != 0 goto allow (28)
+        step(0x55, 0x00, 2, 0),
+        // 26: r2 = *(u8*)(r10 - 4); if r2 == 0xff goto drop (30)
+        step(0x71, 0xa2, -4, 0),
+        step(0x15, 0x02, 2, 0xff),
+        // 28: allow: return 1
         step(0xb7, 0x00, 0, 1),
-        step(0x55, 0x02, 1, 1),
+        step(0x95, 0x00, 0, 0),
+        // 30: drop: return 0
         step(0xb7, 0x00, 0, 0),
         step(0x95, 0x00, 0, 0),
     ];

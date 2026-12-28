@@ -132,14 +132,23 @@ pub fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
     [&[kind], &length[..], body].concat()
 }
 
+/// The most bytes in a launcher answer frame body.
+const MAX_FRAME_BODY: usize = 8 << 20;
+
 /// The next frame, and the descriptor that came with it.
 pub fn read_frame(stream: &UnixStream) -> io::Result<(u8, Vec<u8>, Option<OwnedFd>)> {
     let mut head = [0; 5];
     let mut fds = receive(stream, &mut head)?;
-    let length = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
+    if fds.len() > 1 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let length = usize::try_from(u32::from_le_bytes([head[1], head[2], head[3], head[4]])).map_err(|_| io::ErrorKind::InvalidData)?;
+    if length > MAX_FRAME_BODY {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let mut body = Vec::new();
-    stream.take(u64::from(length)).read_to_end(&mut body)?;
-    if body.len() as u64 != u64::from(length) {
+    stream.take(length as u64).read_to_end(&mut body)?;
+    if body.len() != length {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok((head[0], body, fds.pop()))
@@ -171,7 +180,13 @@ pub fn send(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> io::Result<()> 
         (*header).cmsg_type = libc::SCM_RIGHTS;
         (*header).cmsg_len = libc::CMSG_LEN(data) as _;
         std::ptr::copy_nonoverlapping(fds.as_ptr().cast(), libc::CMSG_DATA(header), data as usize);
-        libc::sendmsg(stream.as_raw_fd(), &message, libc::MSG_NOSIGNAL)
+        loop {
+            let s = libc::sendmsg(stream.as_raw_fd(), &message, libc::MSG_NOSIGNAL);
+            if s < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break s;
+        }
     };
     let sent = usize::try_from(sent).map_err(|_| io::Error::last_os_error())?;
     (&*stream).write_all(&bytes[sent..])
@@ -183,6 +198,7 @@ pub fn receive(mut stream: &UnixStream, bytes: &mut [u8]) -> io::Result<Vec<Owne
     let mut control: Control = [0; 8];
     let mut part = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
     let mut fds = Vec::new();
+    let mut overflow = false;
     // SAFETY: as in `send`; the kernel writes at most the given lengths into `part` and
     // `control`, and the CMSG macros stay within what it wrote. Every descriptor in an
     // SCM_RIGHTS message is new and belongs to this process alone.
@@ -191,16 +207,34 @@ pub fn receive(mut stream: &UnixStream, bytes: &mut [u8]) -> io::Result<Vec<Owne
         message.msg_iov = &mut part;
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = libc::CMSG_SPACE(3 * size_of::<RawFd>() as libc::c_uint) as _;
-        let received = libc::recvmsg(stream.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC);
-        if received > 0 {
-            let header = libc::CMSG_FIRSTHDR(&message);
-            if !header.is_null() && (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
-                let data = (*header).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
-                for index in 0..data / size_of::<RawFd>() {
-                    let fd = libc::CMSG_DATA(header).cast::<RawFd>().add(index).read_unaligned();
-                    fds.push(OwnedFd::from_raw_fd(fd));
+        let received = loop {
+            message.msg_controllen = libc::CMSG_SPACE(3 * size_of::<RawFd>() as libc::c_uint) as _;
+            message.msg_flags = 0;
+            let r = libc::recvmsg(stream.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC);
+            if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break r;
+        };
+        if received >= 0 {
+            let cmsg_zero = libc::CMSG_LEN(0) as usize;
+            let mut header = libc::CMSG_FIRSTHDR(&message);
+            while !header.is_null() {
+                let cmsg_len = (*header).cmsg_len as usize;
+                if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS && cmsg_len >= cmsg_zero {
+                    let data = cmsg_len - cmsg_zero;
+                    for index in 0..data / size_of::<RawFd>() {
+                        let fd = libc::CMSG_DATA(header).cast::<RawFd>().add(index).read_unaligned();
+                        let owned = OwnedFd::from_raw_fd(fd);
+                        if fds.len() < 3 {
+                            fds.push(owned);
+                        } else {
+                            drop(owned);
+                            overflow = true;
+                        }
+                    }
                 }
+                header = libc::CMSG_NXTHDR(&message, header);
             }
         }
         (received, message.msg_flags)
@@ -209,7 +243,7 @@ pub fn receive(mut stream: &UnixStream, bytes: &mut [u8]) -> io::Result<Vec<Owne
     if received == 0 {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    if flags & libc::MSG_CTRUNC != 0 {
+    if flags & libc::MSG_CTRUNC != 0 || overflow {
         return Err(io::ErrorKind::InvalidData.into());
     }
     stream.read_exact(&mut bytes[received..])?;

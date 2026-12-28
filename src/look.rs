@@ -20,7 +20,6 @@ use std::path::Path;
 use crate::agents::Copy;
 use crate::launch::{no, Answer};
 use crate::mark::{account, group_id, MARK_GROUP};
-use crate::system::has_systemd;
 use crate::walls::is_kept_from;
 
 /// The one folder on no disk that is the agent program's own.
@@ -79,7 +78,7 @@ pub fn walls(uid: u32) -> Answer<Vec<String>> {
     };
     let home = account.home.to_string_lossy().into_owned();
     // systemd reads spaces, quotes and colons in a path as its own.
-    if !home.starts_with('/') || home.len() < 2 || !home.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte)) {
+    if !home.starts_with('/') || home.len() < 2 || home.len() > 4096 || !home.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte)) {
         return no(format!("The home folder {home:?} has a name that the walls of `look` cannot be built around."));
     }
     let mut walls: Vec<String> = WALLS.iter().map(|&wall| wall.to_owned()).collect();
@@ -107,28 +106,39 @@ pub fn check(home: &CStr, other: Option<libc::pid_t>) -> Result<(), &'static str
     let groups = status.lines().find_map(|line| line.strip_prefix("Groups:"));
     let fails = |path: &str| fs::symlink_metadata(path).is_err();
     let silent = |own: &str, to: &str| UdpSocket::bind(own).and_then(|socket| socket.send_to(b"?", to)).is_err();
-    let mut pair = [0; 2];
+    let mut pair = [-1; 2];
     // SAFETY: `pair` has room for the two descriptors.
-    let paired = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) } == 0;
+    let paired = unsafe {
+        let rc = libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr());
+        if rc == 0 {
+            libc::close(pair[0]);
+            libc::close(pair[1]);
+        }
+        rc == 0
+    };
     let broadcasts = UdpSocket::bind("0.0.0.0:0").is_ok_and(|socket| socket.set_broadcast(true).is_ok());
-    // SAFETY: none of these calls touches memory but `home`, which is a C string. The socket, if
-    // there is one, is closed when this process gives up.
-    let (first, socket, socket_error, home_error, namespace) = unsafe {
-        let socket = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
-        let socket_error = io::Error::last_os_error().raw_os_error();
+    // SAFETY: none of these calls touches memory but `home`, which is a C string.
+    let (first, socket_blocked, home_error, namespace) = unsafe {
+        let socket = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        let socket_error = if socket >= 0 {
+            libc::close(socket);
+            None
+        } else {
+            io::Error::last_os_error().raw_os_error()
+        };
         let writable = libc::access(home.as_ptr(), libc::W_OK);
         let home_error = if writable == 0 { None } else { io::Error::last_os_error().raw_os_error() };
-        (libc::getpid() == 1, socket, socket_error, home_error, libc::unshare(libc::CLONE_NEWUSER))
+        (libc::getpid() == 1, socket < 0 && socket_error == Some(libc::EAFNOSUPPORT), home_error, libc::unshare(libc::CLONE_NEWUSER))
     };
     let walls = [
         (is("NoNewPrivs:", "1") && is("CapBnd:", "0000000000000000") && is("Seccomp:", "2"), "it could get rights"),
         (groups.is_some_and(|groups| !groups.split_whitespace().any(|group| Some(group) == mark.as_deref())), "it has the group of a mark"),
         (namespace != 0, "it could make a namespace"),
         (other.map_or(first, is_kept_from), if other.is_none() { "it could see other processes" } else { "it could reach into other processes" }),
-        (socket < 0 && socket_error == Some(libc::EAFNOSUPPORT), "it could reach other programs through a socket"),
+        (socket_blocked, "it could reach other programs through a socket"),
         (other.is_some() || (silent("0.0.0.0:0", "127.0.0.1:9") && silent("[::]:0", "[::1]:9")), "it could reach this computer's own network services"),
-        // Without systemd no wall stands in front of the groups of listeners.
-        (!paired && !broadcasts && (!has_systemd() || silent("0.0.0.0:0", "239.255.255.250:9")), "it could send to other programs by a pair of sockets or to the whole network"),
+        // In a container no cgroup BPF wall stands in front of the groups of listeners.
+        (!paired && !broadcasts && (other.is_some() || silent("0.0.0.0:0", "239.255.255.250:9")), "it could send to other programs by a pair of sockets or to the whole network"),
         (home_error == Some(libc::EROFS), "it could write in the home folder"),
         (fails("/run/dbus") && fails("/run/user") && fails("/run/recagent"), "it could see the folders of running services"),
     ];

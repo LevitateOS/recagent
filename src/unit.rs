@@ -213,7 +213,7 @@ impl Unit<'_> {
                     walls::build(&account, self.uid).map_err(naming("a wall of files"))?;
                     // The keys of the session stay outside.
                     libc::syscall(libc::SYS_keyctl, 1 /* KEYCTL_JOIN_SESSION_KEYRING */, 0, 0, 0, 0);
-                    walls::drop_capabilities()?;
+                    walls::drop_bounding_capabilities()?;
                 } else {
                     groups.push(group_id(MARK_GROUP).ok_or(io::ErrorKind::NotFound)?);
                 }
@@ -222,6 +222,7 @@ impl Unit<'_> {
                 checked(libc::setresuid(self.uid, self.uid, self.uid))?;
             }
             if look {
+                walls::clear_capabilities()?;
                 walls::close_calls(is_container()).map_err(naming("a wall of system calls"))?;
             }
             Ok(())
@@ -448,9 +449,9 @@ pub fn without_rights(command: &mut Command, seconds: u32) {
     }
 }
 
-/// Has `command` run as the account `uid`, with its groups and no way to more rights, and end
-/// with this process or after `seconds`.
-pub fn as_account(command: &mut Command, uid: u32, seconds: Option<u32>) -> io::Result<()> {
+/// Has `command` run as the account `uid`, with its groups and no way to more rights, optionally
+/// changing into `dir` after dropping privileges, and end with this process or after `seconds`.
+pub fn as_account(command: &mut Command, uid: u32, dir: Option<CString>, seconds: Option<u32>) -> io::Result<()> {
     let account = account(uid).ok_or(io::ErrorKind::NotFound)?;
     let groups = groups(&account).ok_or(io::ErrorKind::NotFound)?;
     let group = account.group;
@@ -461,6 +462,10 @@ pub fn as_account(command: &mut Command, uid: u32, seconds: Option<u32>) -> io::
             checked(libc::setgroups(groups.len() as _, groups.as_ptr()))?;
             checked(libc::setresgid(group, group, group))?;
             checked(libc::setresuid(uid, uid, uid))?;
+            walls::clear_capabilities()?;
+            if let Some(dir) = &dir {
+                checked(libc::chdir(dir.as_ptr()))?;
+            }
             checked(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0, 0, 0))?;
             if let Some(seconds) = seconds {
                 libc::alarm(seconds);

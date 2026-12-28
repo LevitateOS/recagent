@@ -31,6 +31,8 @@ const RECMCP: &str = "/usr/bin/recmcp";
 const PATIENCE: Duration = Duration::from_secs(5);
 /// The most connections of one account at a time.
 const MOST_CLIENTS: usize = 8;
+/// The most concurrent connections across all accounts.
+const MOST_TOTAL_CLIENTS: usize = 64;
 /// How long to stay for the next question when there is no rule.
 const IDLE: Duration = Duration::from_secs(10);
 /// How often to look whether an account is gone.
@@ -61,8 +63,12 @@ struct Counted {
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        if let Some(own) = self.open.lock().unwrap_or_else(PoisonError::into_inner).get_mut(&self.uid) {
-            *own -= 1;
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(own) = open.get_mut(&self.uid) {
+            *own = own.saturating_sub(1);
+            if *own == 0 {
+                open.remove(&self.uid);
+            }
         }
     }
 }
@@ -735,7 +741,7 @@ fn recmcp(unit: &str, properties: &[&str], without_systemd: Rights, args: &[&str
             Rights::Files => without_rights(&mut command, 20),
             Rights::None => {
                 let nobody = account_id(EVENTS_ACCOUNT).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the account recagent-events does not exist"))?;
-                as_account(&mut command, nobody, None)?;
+                as_account(&mut command, nobody, None, None)?;
             }
         }
         return command.stdin(Stdio::piped()).stdout(output).spawn();
@@ -870,11 +876,12 @@ fn serve(socket: &UnixListener, to: &Sender<News>) {
         let Ok(peer) = wire::peer(&client) else { continue };
         {
             let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
-            let own = open.entry(peer.uid).or_default();
-            if *own >= MOST_CLIENTS {
+            let total: usize = open.values().sum();
+            let own = open.get(&peer.uid).copied().unwrap_or(0);
+            if total >= MOST_TOTAL_CLIENTS || own >= MOST_CLIENTS {
                 continue;
             }
-            *own += 1;
+            *open.entry(peer.uid).or_default() += 1;
         }
         let client = Client { stream: client, _counted: Counted { open: open.clone(), uid: peer.uid } };
         let to = to.clone();
