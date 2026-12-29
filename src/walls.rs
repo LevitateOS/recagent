@@ -78,6 +78,53 @@ pub fn read_only() -> io::Result<()> {
     Ok(())
 }
 
+/// True when every `nameserver` entry in `text` points to loopback (so a local
+/// DNS stub is configured, which `close_loopback()` drops inside `look`).
+fn only_loopback_dns(text: &str) -> bool {
+    let mut saw_any = false;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(addr) = parts.next() else { continue };
+        saw_any = true;
+        let loopback = addr.starts_with("127.") || addr == "::1";
+        if !loopback {
+            return false;
+        }
+    }
+    saw_any
+}
+
+/// Finds an upstream resolv.conf file when `/etc/resolv.conf` points to a
+/// loopback stub (matching `crate::look::walls`, plus NetworkManager/upstream
+/// fallbacks so internet DNS keeps working if a local `.local`/DNS stub runs
+/// on `127.0.0.1`).
+fn upstream_resolv(canonical: &Path) -> Option<PathBuf> {
+    if canonical.ends_with("stub-resolv.conf") {
+        let sibling = canonical.with_file_name("resolv.conf");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    let text = fs::read_to_string(canonical).ok()?;
+    if !only_loopback_dns(&text) {
+        return None;
+    }
+    for candidate in [
+        "/run/NetworkManager/no-stub-resolv.conf",
+        "/run/NetworkManager/resolv.conf",
+        "/run/systemd/resolve/resolv.conf",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_file() && fs::read_to_string(p).is_ok_and(|t| !t.trim().is_empty() && !only_loopback_dns(&t)) {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
 /// Makes the whole file system read-only, and the places that a program needs to write in new
 /// and empty.
 pub fn build(account: &Account, uid: u32) -> io::Result<()> {
@@ -85,9 +132,16 @@ pub fn build(account: &Account, uid: u32) -> io::Result<()> {
 
     // Taken out of the folders that are covered below.
     let devices = DEVICES.map(|name| taken(&Path::new("/dev").join(name)));
-    // The names of the network's servers, when their file is in the hidden /run.
-    let names = fs::canonicalize("/etc/resolv.conf").ok().filter(|file| file.starts_with("/run"));
-    let names = names.map(|file| taken(&file).map(|names| (file, names))).transpose()?;
+    // The names of the network's servers, when their file is in the hidden /run
+    // or when `/etc/resolv.conf` points at a loopback stub that `close_loopback` blocks.
+    let resolv_canon = fs::canonicalize("/etc/resolv.conf").ok();
+    let upstream = resolv_canon.as_deref().and_then(upstream_resolv);
+    let names = match (&resolv_canon, &upstream) {
+        (_, Some(up)) => Some((PathBuf::from("/etc/resolv.conf"), up.clone())),
+        (Some(file), None) if file.starts_with("/run") => Some((file.clone(), file.clone())),
+        _ => None,
+    };
+    let names = names.map(|(target, source)| taken(&source).map(|fd| (target, fd))).transpose()?;
 
     empty(Path::new("/dev"), libc::MS_NOSUID | libc::MS_NOEXEC, "mode=0755,size=64k")?;
     for (name, device) in DEVICES.iter().zip(devices) {
@@ -104,8 +158,10 @@ pub fn build(account: &Account, uid: u32) -> io::Result<()> {
     }
     empty(Path::new("/run"), LOCKED, "mode=0755")?;
     if let Some((file, names)) = names {
-        fs::create_dir_all(file.parent().unwrap_or(Path::new("/run")))?;
-        File::create(&file)?;
+        if file.starts_with("/run") {
+            fs::create_dir_all(file.parent().unwrap_or(Path::new("/run")))?;
+            File::create(&file)?;
+        }
         put(&names, &file)?;
     }
     let private = Path::new("/run/agent");

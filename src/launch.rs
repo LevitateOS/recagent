@@ -81,7 +81,7 @@ pub fn may_have_mark(uid: u32, run: bool) -> Answer<()> {
     if !is_admin(uid) {
         let name = account_name(uid);
         let ask = if run { "Start the program without `recagent run`, or ask" } else { "Ask" };
-        return no(format!("Your account is no administrator, so an AI of yours cannot have root. {ask} an administrator to run: sudo usermod -aG wheel {name}"));
+        return no(format!("Your account is no administrator, so an AI of yours cannot have root. {ask} an administrator to run: {}", system::add_admin(&name)));
     }
     // A container cannot set it: it is the computer's (docs/ai-accounts.md, section 15).
     if !system::is_container() && !ptrace_is_limited() {

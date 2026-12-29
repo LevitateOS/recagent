@@ -76,6 +76,11 @@ pub fn group_again() -> &'static str {
     if has_systemd() { "sudo systemd-sysusers" } else { "sudo addgroup -S agentmark" }
 }
 
+/// The command that puts `name` in the administrator group (`wheel`).
+pub fn add_admin(name: &str) -> String {
+    if has_systemd() { format!("sudo usermod -aG wheel {name}") } else { format!("sudo addgroup {name} wheel") }
+}
+
 /// The command that shows what was logged under `tag`.
 pub fn log_of(tag: &str) -> String {
     match system() {

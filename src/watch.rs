@@ -531,7 +531,7 @@ fn stopped(uid: u32, other: bool) -> Option<String> {
 
 /// For root, who wants to give a rule root in an account that cannot have it.
 fn no_root(name: &str) -> String {
-    format!("{name} is no administrator, so an AI of theirs cannot have root. Use --may look, or make them an administrator: sudo usermod -aG wheel {name}")
+    format!("{name} is no administrator, so an AI of theirs cannot have root. Use --may look, or make them an administrator: {}", system::add_admin(name))
 }
 
 /// What a rule does, for the person.
@@ -741,7 +741,7 @@ fn recmcp(unit: &str, properties: &[&str], without_systemd: Rights, args: &[&str
             Rights::Files => without_rights(&mut command, 20),
             Rights::None => {
                 let nobody = account_id(EVENTS_ACCOUNT).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the account recagent-events does not exist"))?;
-                as_account(&mut command, nobody, None, None)?;
+                crate::unit::as_account_isolated(&mut command, nobody, None, None, true)?;
             }
         }
         return command.stdin(Stdio::piped()).stdout(output).spawn();

@@ -430,16 +430,29 @@ fn another_process(uid: u32) -> io::Result<Other> {
 
 /// Has `command`, a program of root's, run without root's rights over the system, and end with
 /// this process or after `seconds`. Outside a container, which cannot give it that, it also has
-/// the file system read-only.
+/// the file system read-only and hides `/home` (and `/var/home` when present), matching
+/// `ProtectHome=yes` on systemd.
 pub fn without_rights(command: &mut Command, seconds: u32) {
     let parent = std::process::id();
     let read_only = !is_container();
-    // SAFETY: the closure makes system calls alone, on numbers it owns.
+    // SAFETY: the closure makes system calls alone, on numbers and static C strings it owns.
     unsafe {
         command.pre_exec(move || {
             if read_only {
                 checked(libc::unshare(libc::CLONE_NEWNS))?;
                 walls::read_only()?;
+                for home in [c"/var/home", c"/home"] {
+                    let mut st: libc::stat = zeroed();
+                    if libc::lstat(home.as_ptr(), &raw mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                        let _ = libc::mount(
+                            c"tmpfs".as_ptr(),
+                            home.as_ptr(),
+                            c"tmpfs".as_ptr(),
+                            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_RDONLY,
+                            c"mode=0000".as_ptr().cast(),
+                        );
+                    }
+                }
             }
             walls::drop_capabilities()?;
             checked(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0, 0, 0))?;
@@ -451,14 +464,28 @@ pub fn without_rights(command: &mut Command, seconds: u32) {
 
 /// Has `command` run as the account `uid`, with its groups and no way to more rights, optionally
 /// changing into `dir` after dropping privileges, and end with this process or after `seconds`.
-pub fn as_account(command: &mut Command, uid: u32, dir: Option<CString>, seconds: Option<u32>) -> io::Result<()> {
+/// `read_only_root` (used for `recmcp events` without systemd) gives it a private mount
+/// namespace with a read-only filesystem and a fresh `/tmp`.
+pub fn as_account_isolated(command: &mut Command, uid: u32, dir: Option<CString>, seconds: Option<u32>, read_only_root: bool) -> io::Result<()> {
     let account = account(uid).ok_or(io::ErrorKind::NotFound)?;
     let groups = groups(&account).ok_or(io::ErrorKind::NotFound)?;
     let group = account.group;
     let parent = std::process::id();
+    let isolate = read_only_root && !is_container();
     // SAFETY: the closure makes system calls alone, on numbers and memory it owns.
     unsafe {
         command.pre_exec(move || {
+            if isolate {
+                checked(libc::unshare(libc::CLONE_NEWNS))?;
+                walls::read_only()?;
+                let _ = libc::mount(
+                    c"tmpfs".as_ptr(),
+                    c"/tmp".as_ptr(),
+                    c"tmpfs".as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    c"mode=1777".as_ptr().cast(),
+                );
+            }
             checked(libc::setgroups(groups.len() as _, groups.as_ptr()))?;
             checked(libc::setresgid(group, group, group))?;
             checked(libc::setresuid(uid, uid, uid))?;
@@ -474,4 +501,10 @@ pub fn as_account(command: &mut Command, uid: u32, dir: Option<CString>, seconds
         });
     }
     Ok(())
+}
+
+/// Has `command` run as the account `uid`, with its groups and no way to more rights, optionally
+/// changing into `dir` after dropping privileges, and end with this process or after `seconds`.
+pub fn as_account(command: &mut Command, uid: u32, dir: Option<CString>, seconds: Option<u32>) -> io::Result<()> {
+    as_account_isolated(command, uid, dir, seconds, false)
 }
