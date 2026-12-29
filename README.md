@@ -374,6 +374,10 @@ Every other call and every error is a no (exit 1).
 (`distro/builder/os-recipes/sudo-rs/agent-mark.sudoers`) scopes sudo's settings
 for marked processes to it, so the person's own terminals keep sudo's memory.
 
+## Package
+
+[recagent.rhai](recagent.rhai) is its Recipe package. There is one archive for systemd and one for OpenRC, each the installed tree: the trees LevitateOS's `install-tools` recipe makes of the four programs (`recagent` with [dist/](dist/)), and `usr/share/licenses/recagent/` with `LICENSE-MIT`, `LICENSE-APACHE` and the build's `THIRD-PARTY-LICENSES.txt`. The links that switch a service on are relative in the archive; Recipe refuses an absolute one.
+
 ## Licence
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at
