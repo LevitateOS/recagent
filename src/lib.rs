@@ -6,6 +6,7 @@
 pub mod agents;
 pub mod events;
 pub mod exec;
+pub mod keeper;
 pub mod launch;
 pub mod ledger;
 pub mod list;

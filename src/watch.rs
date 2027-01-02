@@ -670,7 +670,7 @@ fn journal(name: &str) -> io::Result<OwnedFd> {
 
 /// The same without systemd: into the syslog, or in a container to its first process's output,
 /// which the engine keeps.
-fn log(name: &str) -> io::Result<OwnedFd> {
+pub(crate) fn log(name: &str) -> io::Result<OwnedFd> {
     /// What one line of BusyBox's syslogd has room for.
     const LONGEST: usize = 800;
     let (reader, writer) = io::pipe()?;
@@ -721,7 +721,7 @@ impl Drop for Sending {
 const EVENTS_ACCOUNT: &std::ffi::CStr = c"recagent-events";
 
 /// What recmcp has where no unit limits it.
-enum Rights {
+pub(crate) enum Rights {
     /// Root's files.
     Files,
     /// An account of its own.
@@ -729,7 +729,7 @@ enum Rights {
 }
 
 /// A command of recmcp in a unit of its own, which ends with this one.
-fn recmcp(unit: &str, properties: &[&str], without_systemd: Rights, args: &[&str], output: Stdio) -> io::Result<Child> {
+pub(crate) fn recmcp(unit: &str, properties: &[&str], without_systemd: Rights, args: &[&str], output: Stdio) -> io::Result<Child> {
     if !std::path::Path::new(RECMCP).exists() {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("this system has no {RECMCP}")));
     }

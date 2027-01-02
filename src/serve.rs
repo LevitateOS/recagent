@@ -1,5 +1,6 @@
 //! Without systemd: the one service of recagent, `recagent-launcher --serve`. It is the OpenRC
-//! service `recagent`, and in a container the container's own first process. It listens on the
+//! service `recagent`, and in a container the container's own first process or a child of it
+//! (`crate::keeper`). It listens on the
 //! three sockets and starts the same launcher, stop switch and watcher that systemd starts
 //! elsewhere (`dist/*.socket`, `dist/*.path`), with the same limits. Each ends with it.
 
@@ -47,6 +48,8 @@ enum What {
     Launcher(u32),
     Stop(u32, Instant),
     Watcher,
+    /// Of a container (`crate::keeper`).
+    Keeper,
 }
 
 pub fn main() -> ExitCode {
@@ -80,13 +83,15 @@ fn serve() -> io::Result<()> {
         fs::create_dir_all(folder)?;
         fs::set_permissions(folder, Permissions::from_mode(mode))?;
     }
-    if system::is_container() && !can_have_groups() {
+    // Beside a program of the person's own nobody asked for that.
+    if system::is_container() && std::process::id() == 1 && !can_have_groups() {
         eprintln!("`recagent run` cannot give an AI root here. {}.", system::NEEDS);
     }
     let sockets = [listen(wire::SOCKET)?, listen(wire::STOP_SOCKET)?, listen(rules::SOCKET)?];
     let mut children: HashMap<libc::pid_t, What> = HashMap::new();
     let mut number = 0_u64;
     let mut watch_from = Instant::now();
+    let mut keep_from = Instant::now();
     loop {
         let watched = children.values().any(|what| *what == What::Watcher);
         let rests = Instant::now() < watch_from;
@@ -96,10 +101,16 @@ fn serve() -> io::Result<()> {
             watch_from = Instant::now() + AGAIN;
             continue;
         }
-        let count = |stops: bool| children.values().filter(|what| matches!(what, What::Stop(..)) == stops && **what != What::Watcher).count();
+        let kept = !system::is_container() || children.values().any(|what| *what == What::Keeper);
+        if !kept && Instant::now() >= keep_from {
+            start(&mut children, What::Keeper, &["--keep"], None, None);
+            keep_from = Instant::now() + AGAIN;
+            continue;
+        }
+        let count = |stops: bool| children.values().filter(|what| matches!(what, What::Stop(..)) == stops && !matches!(what, What::Watcher | What::Keeper)).count();
         let open = [count(false) < MOST, count(true) < MOST, !watched && !rests];
         let fds = [0, 1, 2].map(|socket| if open[socket] { sockets[socket].as_raw_fd() } else { -1 });
-        let limited = rests || count(true) > 0 || !open[0] || !open[1];
+        let limited = rests || !kept || count(true) > 0 || !open[0] || !open[1];
         let [launcher, stop, rule, signal] = wait([fds[0], fds[1], fds[2], signals.as_raw_fd()], if limited { 1000 } else { -1 })?;
 
         if signal {
@@ -158,7 +169,11 @@ fn take(socket: &UnixListener, children: &mut HashMap<libc::pid_t, What>, most: 
 
 fn start(children: &mut HashMap<libc::pid_t, What>, what: What, args: &[&str], client: Option<OwnedFd>, socket: Option<RawFd>) {
     let mut command = Command::new(LAUNCHER);
-    command.env_clear().current_dir("/").args(args).stdin(client.map_or_else(Stdio::null, Stdio::from));
+    // The agent of a container may need what the container was given.
+    if what != What::Keeper {
+        command.env_clear();
+    }
+    command.current_dir("/").args(args).stdin(client.map_or_else(Stdio::null, Stdio::from));
     let parent = std::process::id();
     // SAFETY: the closure makes system calls alone; `none` is an empty set.
     unsafe {
@@ -201,7 +216,7 @@ fn end(mut children: HashMap<libc::pid_t, What>) -> io::Result<()> {
         let units = slices.into_iter().flatten().flatten().flatten();
         units.map(|unit| unit.path()).filter(|unit| unit.is_dir()).collect()
     };
-    for (pid, _) in children.iter().filter(|(_, what)| **what == What::Watcher) {
+    for (pid, _) in children.iter().filter(|(_, what)| matches!(what, What::Watcher | What::Keeper)) {
         // SAFETY: the call touches no memory, and the child is not reaped yet.
         unsafe { libc::kill(*pid, libc::SIGTERM) };
     }

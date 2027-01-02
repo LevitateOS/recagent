@@ -26,7 +26,7 @@ use recagent::launch::{self, because, no, Answer, By, May, Order, Refusal, Termi
 use recagent::list::file_name;
 use recagent::mark::{born, read_link_as_its_owner, same_namespace, SLICE};
 use recagent::wire::{self, checked, peer, Header, Request, HEADER};
-use recagent::{power, serve, settings, stop, system, unit, watch};
+use recagent::{keeper, power, serve, settings, stop, system, unit, watch};
 
 /// How long a client may take to send its request, and to take an answer.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -41,6 +41,7 @@ fn main() -> ExitCode {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         // Without systemd: what does its work (`recagent::serve`, `recagent::unit`).
         ["--serve"] => return serve::main(),
+        ["--keep"] => return keeper::main(),
         ["--unit", ..] => return unit::main(&args[1..]),
         ["--watch-on", socket] => return watch::main(socket.parse().ok()),
         ["--yes", token] => return yes(token),

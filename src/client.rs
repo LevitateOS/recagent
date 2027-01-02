@@ -17,7 +17,7 @@ use recagent::wire::{self, checked, is_terminal, Request};
 use recagent::events::{Kind, KINDS};
 use recagent::launch::{self, May};
 use recagent::rules::{self, Ask, Do, Rule, Said, Shown};
-use recagent::{agents, list, notice, power, serve, system, unit};
+use recagent::{agents, keeper, list, notice, power, serve, system, unit};
 
 const HELP: &str = "\
 Usage: recagent run PROGRAM [ARGUMENT...]
@@ -116,6 +116,13 @@ fn main() -> ExitCode {
             say(&why);
             return ExitCode::from(code);
         }
+        Some("serve") if system::is_container() && args.len() > 2 && args[1] == "--" => {
+            let command: Result<Vec<CString>, _> = args[2..].iter().map(|arg| CString::new(arg.as_encoded_bytes())).collect();
+            let Ok(command) = command else { return fail("an argument has a zero byte.") };
+            let (code, why) = keeper::beside(&command, &environment());
+            say(&why);
+            return ExitCode::from(code);
+        }
         Some("-V" | "--version") => writeln!(io::stdout(), "recagent {}", env!("CARGO_PKG_VERSION")),
         Some("run" | "open") if matches!(args.get(1).and_then(|arg| arg.to_str()), Some("-h" | "--help")) => io::stdout().write_all(help(HELP).as_bytes()),
         Some(command @ ("run" | "open")) => {
@@ -145,7 +152,8 @@ fn help(text: &str) -> String {
 This is a container. From outside put `podman exec -it acornoci` before each
 command: you are its administrator then, and need no password. `run` and `open`
 start the program as the account acorn, and ask for no password. `recagent
-serve` is the container's own command.
+serve -- COMMAND` is how the container starts COMMAND: when a disk is nearly full,
+the agent program in the container finds the cause and repairs it by itself.
 "
     )
 }

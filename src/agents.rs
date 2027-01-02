@@ -24,7 +24,7 @@ pub struct Copy {
     pub sign_in: &'static str,
 }
 
-const AGENTS: [Agent; 3] = [
+pub(crate) const AGENTS: [Agent; 3] = [
     Agent {
         name: "claude",
         args: &["-p", "--dangerously-skip-permissions"],

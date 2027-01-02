@@ -327,7 +327,12 @@ The commands, their words and what they do are the same on AcornOS and in AcornO
   `/var/log/messages`.
 - What the agent of a rule says is in `/var/log/messages` on AcornOS, and in `podman
   logs acornoci`.
-- A container can have one event, `disk_nearly_full`. It has to be made for recagent:
+- `recagent serve -- COMMAND` is the entrypoint of AcornOCI: a container that looks after itself
+  (`src/keeper.rs`). It starts the service and becomes COMMAND. When a disk is 90% full the first of
+  `claude`, `codex` and `opencode` that root finds runs as root of the container, in no mark, and repairs
+  it. Nobody adds a rule, is asked or gets a message. The limits are in docs/ai-accounts.md, section 15.
+- For a rule or `recagent run` a container can have one event, `disk_nearly_full`. It has to be made for
+  recagent:
 
 ```sh
 podman run -d --systemd=always --restart unless-stopped --name acornoci \
