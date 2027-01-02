@@ -23,8 +23,9 @@ const HELP: &str = "\
 Usage: recagent run PROGRAM [ARGUMENT...]
        recagent open PROGRAM [ARGUMENT...]
        recagent list [--all] [--json]
-       recagent stop
-       sudo recagent resume
+       recagent stop [--json]
+       sudo recagent resume [--json]
+       recagent notice [--starts | --desktop] [--json]
        recagent rules ...
 
 run     Starts PROGRAM as your AI: sudo inside it asks for no password. Your
@@ -116,6 +117,17 @@ fn main() -> ExitCode {
             say(&why);
             return ExitCode::from(code);
         }
+        Some("serve") if system::is_container() && matches!(args.get(1).and_then(|arg| arg.to_str()), Some("-h" | "--help")) => {
+            writeln!(
+                io::stdout(),
+                "Usage: recagent serve\n       recagent serve -- COMMAND [ARGUMENT...]\n\n\
+Starts the container repair service and, when COMMAND is given, becomes COMMAND\n\
+so it keeps process 1, signals, terminal and exit status."
+            )
+        }
+        Some("serve") if system::is_container() && args.len() == 2 && args[1] == "--" => {
+            return fail("name the command to start after `--`, as in: recagent serve -- /bin/sh");
+        }
         Some("serve") if system::is_container() && args.len() > 2 && args[1] == "--" => {
             let command: Result<Vec<CString>, _> = args[2..].iter().map(|arg| CString::new(arg.as_encoded_bytes())).collect();
             let Ok(command) = command else { return fail("an argument has a zero byte.") };
@@ -197,16 +209,18 @@ fn fail(why: &str) -> ExitCode {
 /// The commands but `run`.
 fn look_after(command: &str, args: &[OsString]) -> ExitCode {
     let args: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap_or("?")).collect();
+    let json = args.contains(&"--json");
+    let args: Vec<&str> = args.into_iter().filter(|a| *a != "--json").collect();
     let (uid, root) = (caller(), is_root());
     let done = match (command, &args[..]) {
-        ("list", options) if options.iter().all(|option| matches!(*option, "--all" | "--json")) => {
-            list::list(uid, options.contains(&"--all"), options.contains(&"--json"))
+        ("list", options) if options.iter().all(|option| *option == "--all") => {
+            list::list(uid, options.contains(&"--all"), json)
                 .map_err(|error| format!("the system did not say what runs ({error})."))
         }
-        ("notice", []) => return seen(notice::notice(uid, false, false)),
-        ("notice", ["--starts"]) => return seen(notice::notice(uid, false, true)),
-        ("notice", ["--desktop"]) => return seen(notice::notice(uid, true, false)),
-        ("stop", []) if !root => stop(None),
+        ("notice", []) => return seen_json(json, "notice", notice::notice(uid, false, false)),
+        ("notice", ["--starts"]) => return seen_json(json, "notice", notice::notice(uid, false, true)),
+        ("notice", ["--desktop"]) => return seen_json(json, "notice", notice::notice(uid, true, false)),
+        ("stop", []) if !root => stop(None).map(|msg| format_action_json(json, "stop", uid, msg)),
         ("stop", ["--user", name]) if !root => Err(format!("another account's AI needs an administrator: {}", system::typed(&format!("sudo recagent stop --user {name}")))),
         ("resume", [] | ["--user", _]) if !root => {
             let typed = ["sudo recagent resume"].iter().chain(&args).copied().collect::<Vec<_>>().join(" ");
@@ -217,15 +231,44 @@ fn look_after(command: &str, args: &[OsString]) -> ExitCode {
                 (false, false) => format!("this needs an administrator, who runs: {typed}"),
             })
         }
-        ("stop", [] | ["--user", _]) => whose(args.get(1).copied()).and_then(|uid| stop(Some(uid))),
-        ("resume", [] | ["--user", _]) => whose(args.get(1).copied()).and_then(resume),
+        ("stop", [] | ["--user", _]) => whose(args.get(1).copied()).and_then(|target| stop(Some(target)).map(|msg| format_action_json(json, "stop", target, msg))),
+        ("resume", [] | ["--user", _]) => whose(args.get(1).copied()).and_then(|target| resume(target).map(|msg| format_action_json(json, "resume", target, msg))),
         _ => Err(format!("`recagent {command}` does not know that. `recagent --help` says more.")),
     };
     match done {
         Ok(text) if io::stdout().write_all(text.as_bytes()).is_ok() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(why) => {
-            say(&why);
+            if json {
+                let _ = writeln!(io::stdout(), "{}", serde_json::json!({ "ok": false, "command": command, "text": why }));
+            } else {
+                say(&why);
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn format_action_json(json: bool, command: &str, uid: u32, text: String) -> String {
+    if !json {
+        return text;
+    }
+    let user = account_name(uid);
+    serde_json::json!({ "ok": true, "command": command, "user": user, "text": text.trim_end() }).to_string() + "\n"
+}
+
+fn seen_json(json: bool, command: &str, result: io::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => {
+            if json {
+                let _ = writeln!(io::stdout(), "{}", serde_json::json!({ "ok": true, "command": command }));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            if json {
+                let _ = writeln!(io::stdout(), "{}", serde_json::json!({ "ok": false, "command": command, "text": error.to_string() }));
+            }
             ExitCode::FAILURE
         }
     }
@@ -464,11 +507,6 @@ fn in_words(said: &Said, all: bool, uid: u32, other: bool) -> String {
 /// Text for a terminal: an AI may have written it.
 fn printable(text: &str) -> String {
     text.chars().map(|letter| if letter.is_control() && !matches!(letter, '\n' | '\t') { '?' } else { letter }).collect()
-}
-
-/// A login goes on whatever became of the notice.
-fn seen(result: io::Result<()>) -> ExitCode {
-    if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 fn is_root() -> bool {

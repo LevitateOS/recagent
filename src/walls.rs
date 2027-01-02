@@ -89,7 +89,7 @@ fn only_loopback_dns(text: &str) -> bool {
         }
         let Some(addr) = parts.next() else { continue };
         saw_any = true;
-        let loopback = addr.starts_with("127.") || addr == "::1";
+        let loopback = addr.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
         if !loopback {
             return false;
         }

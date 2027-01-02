@@ -62,7 +62,8 @@ const FOLDERS: [&str; 8] =
 /// is no service, and the command runs all the same.
 pub fn beside(command: &[CString], environment: &[CString]) -> (u8, String) {
     // `recagent serve` as the command is that service itself.
-    let serves = command.len() == 2 && command[0].to_bytes().ends_with(b"recagent") && command[1].to_bytes() == b"serve";
+    let base = command.first().and_then(|c| Path::new(OsStr::from_bytes(c.to_bytes())).file_name());
+    let serves = command.len() == 2 && base == Some(OsStr::new("recagent")) && command[1].to_bytes() == b"serve";
     // SAFETY: geteuid has no preconditions and cannot fail.
     if !serves && unsafe { libc::geteuid() } == 0 {
         if let Err(error) = service() {
@@ -178,9 +179,9 @@ impl Disk {
         let mut says: libc::statvfs = unsafe { std::mem::zeroed() };
         // SAFETY: `path` is a C string and `says` a record of the right kind.
         checked(unsafe { libc::statvfs(path.as_ptr(), &mut says) }).ok()?;
-        let used = (says.f_blocks - says.f_bfree) * says.f_frsize;
-        let free = says.f_bavail * says.f_frsize;
-        Some(Self { percent: (used * 100).div_ceil((used + free).max(1)), used, free })
+        let used = says.f_blocks.saturating_sub(says.f_bfree).saturating_mul(says.f_frsize);
+        let free = says.f_bavail.saturating_mul(says.f_frsize);
+        Some(Self { percent: used.saturating_mul(100).div_ceil(used.saturating_add(free).max(1)), used, free })
     }
 }
 
@@ -232,7 +233,8 @@ fn times(starts: &File) -> io::Result<[u64; PER_DAY]> {
 
 /// `recagent stop` turns off the AI of the container's account, and this one with it.
 fn is_stopped() -> bool {
-    !power::is_on(account_id(system::CONTAINER_ACCOUNT).unwrap_or(0)).unwrap_or(false)
+    let Some(uid) = account_id(system::CONTAINER_ACCOUNT) else { return false };
+    !power::is_on(uid).unwrap_or(false)
 }
 
 /// The first agent program of the table that root finds.
@@ -256,20 +258,21 @@ fn path() -> std::ffi::OsString {
 /// How many bytes the files have on the disk at `mount`, without what is mounted below it.
 fn size(mount: &Path) -> u64 {
     let Ok(disk) = fs::symlink_metadata(mount).map(|about| about.dev()) else { return 0 };
-    let (mut total, mut linked, mut folders) = (0, HashSet::new(), vec![mount.to_path_buf()]);
+    let (mut total, mut linked, mut folders) = (0u64, HashSet::new(), vec![mount.to_path_buf()]);
     while let Some(folder) = folders.pop() {
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-            let Ok(about) = entry.metadata() else { continue };
+            let Ok(kind) = entry.file_type() else { continue };
+            let Ok(about) = fs::symlink_metadata(entry.path()) else { continue };
             // In an overlay only a folder has the number of the disk itself.
-            if about.is_dir() && about.dev() != disk {
+            if kind.is_dir() && about.dev() != disk {
                 continue;
             }
-            if about.is_dir() {
+            if kind.is_dir() {
                 folders.push(entry.path());
             } else if about.nlink() > 1 && !linked.insert((about.dev(), about.ino())) {
                 continue;
             }
-            total += about.blocks() * 512;
+            total = total.saturating_add(about.blocks().saturating_mul(512));
         }
     }
     total
